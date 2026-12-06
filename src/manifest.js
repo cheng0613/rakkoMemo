@@ -469,6 +469,12 @@ function cwdFromMessages(msgDir, pattern) {
   }
 }
 
+/**
+ * How many opening turns survive trimming. Small on purpose: the head exists to
+ * carry the goal and any uploads, not to preserve the conversation.
+ */
+const KEEP_HEAD_TURNS = 8
+
 /* ------------------------------------------------------------ shared mapping */
 
 /**
@@ -510,8 +516,37 @@ function rowsToTurns(rows, spec, maxTurns) {
       parts,
     })
   }
-  if (turns.length > maxTurns) return turns.slice(-maxTurns)
+  if (turns.length > maxTurns) return keepHeadAndTail(turns, maxTurns)
   return turns
+}
+
+/**
+ * Trim a long session without losing its opening.
+ *
+ * A plain `slice(-maxTurns)` drops the oldest turns, and that is where uploads
+ * live: the user attaches a document in the first message, then talks for
+ * hundreds of turns. Losing the head therefore loses exactly the attachments the
+ * archive exists to preserve. The first few turns are kept, and the gap is
+ * recorded so nothing pretends the transcript was complete.
+ */
+function keepHeadAndTail(turns, maxTurns) {
+  const head = Math.min(KEEP_HEAD_TURNS, Math.floor(maxTurns / 4))
+  const tail = maxTurns - head
+  const omitted = turns.length - head - tail
+  if (omitted <= 0) return turns.slice(-maxTurns)
+
+  const marker = {
+    role: 'meta',
+    rawRole: 'truncated',
+    at: null,
+    error: null,
+    parts: [
+      makePart('meta', {
+        text: `[会话过长：此处省略 ${omitted} 轮。完整转录见归档 ~/.sessionbus/archive]`,
+      }),
+    ],
+  }
+  return [...turns.slice(0, head), marker, ...turns.slice(-tail)]
 }
 
 /**
@@ -724,7 +759,11 @@ function cindyParts(content, role, attachments) {
     ]
   }
   if (typeof content.text === 'string') {
-    return partsFromContent(content.text, role, attachments)
+    // Cindy keeps uploads in sibling `images` / `files` arrays next to `text`,
+    // not as content blocks. Reading only `text` dropped every attachment, so a
+    // user who uploaded a Word document had it vanish from the transcript.
+    const parts = partsFromContent(content.text, role, attachments)
+    return parts.concat(envelopeAttachments(content, attachments))
   }
   if (content.questions || content.answers) {
     return [makePart('meta', { text: stringifyContent(content) })]
@@ -733,6 +772,67 @@ function cindyParts(content, role, attachments) {
     return [makePart('meta', { text: truncate(content.handoff, 4000) })]
   }
   return partsFromContent(content, role, attachments)
+}
+
+/**
+ * Attachments carried beside `text` in an envelope, rather than as blocks.
+ *
+ * Cindy stores an upload as `{name, path}` - a reference to the user's own
+ * file, with nothing inlined. The manifest declares which envelope fields hold
+ * uploads and how, so a harness that inlines payloads instead is a JSON change.
+ */
+function envelopeAttachments(content, attachments) {
+  const fields = attachments?.envelopeFields
+  if (!fields) return []
+  const parts = []
+  for (const [field, declared] of Object.entries(fields)) {
+    const items = content[field]
+    if (!Array.isArray(items)) continue
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      parts.push(envelopeAttachmentPart(item, declared))
+    }
+  }
+  return parts
+}
+
+/**
+ * Build an attachment part from an envelope item.
+ *
+ * `declared.source` is honoured as declared, but the shape is verified: a
+ * declaration claiming inline data that the item does not carry must not
+ * silently produce an empty blob later.
+ */
+function envelopeAttachmentPart(item, declared) {
+  const path = declared.pathPath ? pick(item, declared.pathPath) : undefined
+  const name = (declared.namePath ? pick(item, declared.namePath) : undefined) ?? (typeof path === 'string' ? path.split(/[\\/]/).pop() : undefined)
+  const mime = declared.mimePath ? pick(item, declared.mimePath) : (item.mimeType ?? item.mime ?? item.type)
+
+  const attachment = { name, mime, source: declared.source }
+  if (typeof path === 'string') attachment.path = path
+
+  if (declared.source === 'inline') {
+    const data = declared.dataPath ? pick(item, declared.dataPath) : undefined
+    if (typeof data === 'string') {
+      attachment.data = data
+      attachment.size = Math.floor((data.replace(/[\s=]/g, '').length * 3) / 4)
+    } else {
+      // Declared inline but no payload present. Recording it as unknown keeps the
+      // resource visible instead of dropping it, which is the failure this whole
+      // path exists to avoid.
+      attachment.source = 'unknown'
+    }
+  } else if (declared.source === 'path+content') {
+    const text = declared.textPath ? pick(item, declared.textPath) : undefined
+    if (typeof text === 'string') {
+      attachment.text = text
+      attachment.size = Buffer.byteLength(text, 'utf8')
+    } else {
+      attachment.source = 'path'
+    }
+  }
+
+  return makePart('attachment', { attachment })
 }
 
 /** Apply a manifest's `map` block to a row, producing a Session. */
