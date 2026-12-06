@@ -27,11 +27,14 @@ export const DEFAULT_CONFIG = {
   // Both limits are soft - they warn and stop. Deleting archives automatically
   // would defeat the point of having one, since the user may not know which
   // sessions matter.
+  //
+  // There is deliberately no retention/expiry setting. Archives are kept until
+  // the user removes them by hand: a knob that silently deletes transcripts on a
+  // timer would be a trap, and nothing here is important enough to guess at.
   archive: {
     dir: null, // null = ~/.sessionbus/archive
     softLimitMb: 200,
     blobLimitMb: 2048,
-    retentionDays: null, // null = keep forever
   },
   inject: {
     opencode: { enabled: false, bin: 'opencode', port: 4599, startTimeoutMs: 30000, noReply: true },
