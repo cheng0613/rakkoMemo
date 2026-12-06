@@ -227,7 +227,15 @@ async function handoff(opts) {
   // source session may be compacted or deleted at any moment, and the transcript
   // exists nowhere else. Injection failing is recoverable; losing the transcript
   // is not.
-  const archive = writeArchive({ session, turns: fullTurns, config })
+  // The manifest is the only place that knows how this harness names and shards
+  // its own blob store, so the archive is handed that declaration rather than
+  // guessing a layout per harness.
+  const archive = writeArchive({
+    session,
+    turns: fullTurns,
+    config,
+    blobStore: entry.manifest?.messages?.attachments?.blobStore ?? null,
+  })
   console.log(`\narchive  ${archive.file}`)
   console.log(`         ${archive.turns} turns, ${(archive.bytes / 1024).toFixed(1)} KB`)
   if (archive.blobs.length > 0) {

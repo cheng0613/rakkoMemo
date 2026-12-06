@@ -72,6 +72,46 @@
 > 归档，且 `turnsFor` 的缓存键不含 `maxTurns`，导致先读有界再读无界会拿到有界缓存。
 > 现已修复，并由 `test/archive-audit.test.js` 固定：归档不得含截断标记。
 
+#### 附件的四种形态
+
+归档按 manifest 声明的 `source` 分别处理：
+
+| source | 含义 | 是否复制 |
+| --- | --- | --- |
+| `inline` | base64 在 transcript 里（pi 图片） | ✅ 写 blob —— 这是唯一副本 |
+| `path+content` | transcript 里有文本快照（Claude 上传） | ✅ 写 blob（先脱敏） |
+| `blobUrl` | Harness 自带内容寻址库，按 URL 引用（Cindy 图片） | ✅ 写 blob |
+| `path` | 只引用用户项目文件（Cindy docx） | ❌ 不复制，只记路径 |
+
+**`blobUrl`（Cindy `cindy_process_media`）**：形态为
+`{"text":"","cindy_process_media":[{"kind":"image","url":"cindy-media://blobs/<sha>.<ext>"}]}`。
+`text` 为空导致整行被丢弃（真实会话因此少 9 轮）。payload 不在 transcript 里，
+而在 `Cindy/cindy-media/blobs/<sha前2位>/<sha>.<ext>`。**复制它**：该库属于 Harness，
+清理节奏不由我们控制 —— 删会话并不是丢失图片的唯一途径。
+
+manifest 声明（存储布局差异保持在 JSON 里，不为每个 Harness 写 adapter）：
+
+```json
+"attachments": {
+  "envelopeFields": {
+    "cindy_process_media": { "source": "blobUrl", "urlPath": "url" }
+  },
+  "blobStore": {
+    "dir": "{appData}/Cindy/cindy-media/blobs",
+    "scheme": "cindy-media://blobs/",
+    "shard": 2
+  }
+}
+```
+
+安全边界：URL 里的 digest **只当线索，不当地址**。`resolveBlobUrl()` 只接受
+`^([0-9a-f]{16,})(\.<ext>)?$`，拒绝路径穿越；`writeBlob()` 始终重新哈希**实际写入字节**。
+若实际哈希与 URL digest 不一致，记录 `urlDigestMismatch: true` 而不是采信 URL。
+无法定位时记 `unresolved: true` 并保留 URL —— 读不到的附件不能看起来像本来就不存在。
+
+> **修正一个早期结论**：曾认为「删会话即删附件」。对 pi 成立（内联 base64），
+> 但 Cindy 图片在独立 blob 库里，**删会话不会删图片**。
+
 配置项（已加入 `src/config.js` 的 `DEFAULT_CONFIG`）：
 
 ```js

@@ -805,11 +805,13 @@ function envelopeAttachments(content, attachments) {
  */
 function envelopeAttachmentPart(item, declared) {
   const path = declared.pathPath ? pick(item, declared.pathPath) : undefined
+  const url = declared.urlPath ? pick(item, declared.urlPath) : undefined
   const name = (declared.namePath ? pick(item, declared.namePath) : undefined) ?? (typeof path === 'string' ? path.split(/[\\/]/).pop() : undefined)
   const mime = declared.mimePath ? pick(item, declared.mimePath) : (item.mimeType ?? item.mime ?? item.type)
 
   const attachment = { name, mime, source: declared.source }
   if (typeof path === 'string') attachment.path = path
+  if (typeof url === 'string') attachment.url = url
 
   if (declared.source === 'inline') {
     const data = declared.dataPath ? pick(item, declared.dataPath) : undefined
@@ -829,6 +831,21 @@ function envelopeAttachmentPart(item, declared) {
       attachment.size = Buffer.byteLength(text, 'utf8')
     } else {
       attachment.source = 'path'
+    }
+  } else if (declared.source === 'blobUrl') {
+    // The payload lives in the harness's own content-addressed store and is
+    // named by URL. Nothing to read yet - the archive resolves it at write time.
+    // No name is given in this shape, so derive one from the digest rather than
+    // leaving the attachment anonymous.
+    if (typeof url !== 'string') {
+      attachment.source = 'unknown'
+    } else if (!attachment.name) {
+      const tail = url.slice(url.lastIndexOf('/') + 1)
+      attachment.name = tail
+      if (!attachment.mime) {
+        const ext = tail.includes('.') ? tail.slice(tail.lastIndexOf('.') + 1).toLowerCase() : null
+        attachment.mime = ext === 'png' ? 'image/png' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : null
+      }
     }
   }
 

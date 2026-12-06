@@ -53,7 +53,16 @@
           "source": "path",
           "namePath": "name",
           "pathPath": "path"
+        },
+        "cindy_process_media": {
+          "source": "blobUrl",
+          "urlPath": "url"
         }
+      },
+      "blobStore": {
+        "dir": "{appData}/Cindy/cindy-media/blobs",
+        "scheme": "cindy-media://blobs/",
+        "shard": 2
       }
     }
   },

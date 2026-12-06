@@ -3,6 +3,9 @@
 // system (status machine, packet builder, injectors, UI) understands.
 
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { expandPlaceholders } from './glob.js'
 
 /** @typedef {'user'|'assistant'|'reasoning'|'tool_call'|'tool_result'|'patch'|'meta'|'attachment'} PartKind */
 
@@ -219,6 +222,7 @@ function attachmentPart(block, spec) {
   const data = spec.dataPath ? getPath(block, spec.dataPath) : undefined
   const text = spec.textPath ? getPath(block, spec.textPath) : undefined
   const path = spec.pathPath ? getPath(block, spec.pathPath) : undefined
+  const url = spec.urlPath ? getPath(block, spec.urlPath) : undefined
   const name =
     (spec.namePath ? getPath(block, spec.namePath) : undefined) ??
     (typeof block.filename === 'string' ? block.filename : undefined) ??
@@ -245,15 +249,69 @@ function attachmentPart(block, spec) {
     if (typeof path === 'string') attachment.path = path
   } else if (spec.source === 'path' && typeof path === 'string') {
     attachment.path = path
+  } else if (spec.source === 'blobUrl' && typeof url === 'string') {
+    // A payload the harness keeps in its own content-addressed store and refers
+    // to by URL. Nothing is inlined, so the bytes are resolved later against
+    // the store the manifest declares - see resolveBlobUrl().
+    attachment.url = url
   } else {
     // The declaration did not match the block. Returning null would silently
     // drop the resource again, which is the bug this whole change exists to fix,
     // so keep it as an unclassified attachment and let the caller see it.
     attachment.source = 'unknown'
     if (typeof path === 'string') attachment.path = path
+    if (typeof url === 'string') attachment.url = url
   }
 
   return makePart('attachment', { attachment })
+}
+
+/**
+ * Resolve a harness-hosted blob URL to a file on disk.
+ *
+ * The manifest declares the scheme and the store layout, so a harness that
+ * shards differently is a JSON change rather than new code:
+ *
+ *   blobStore: {
+ *     dir: "{appData}/Cindy/cindy-media/blobs",
+ *     scheme: "cindy-media://blobs/",
+ *     shard: 2            // leading hex chars used as a subdirectory
+ *   }
+ *
+ * The digest in the URL is treated as a *hint*, never as the address. The bytes
+ * are re-hashed on read, because a store that disagrees with its own names would
+ * otherwise let an archive claim a hash it never verified.
+ *
+ * Returns null when the payload cannot be located - a missing blob must stay
+ * visible as a reference rather than become a silent empty attachment.
+ */
+export function resolveBlobUrl(url, blobStore, env = process.env) {
+  if (!blobStore?.dir || !blobStore?.scheme) return null
+  const value = String(url)
+  if (!value.startsWith(blobStore.scheme)) return null
+
+  const rest = value.slice(blobStore.scheme.length)
+  // Only a plain `<hex>.<ext>` name may follow. This is the one place a manifest
+  // value reaches the filesystem, so traversal is rejected rather than sanitised.
+  const match = /^([0-9a-f]{16,})(?:\.([A-Za-z0-9]{1,8}))?$/.exec(rest)
+  if (!match) return null
+  const [, digest, ext] = match
+
+  const dir = expandPlaceholders(blobStore.dir, env)
+  const shard = Number.isInteger(blobStore.shard) ? blobStore.shard : 0
+  const candidates = []
+  const base = shard > 0 ? path.join(dir, digest.slice(0, shard), digest) : path.join(dir, digest)
+  if (ext) candidates.push(`${base}.${ext}`)
+  else for (const e of ['png', 'jpg', 'jpeg', 'gif', 'webp', 'pdf', 'txt', 'md']) candidates.push(`${base}.${e}`)
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate
+    } catch {
+      /* try the next extension */
+    }
+  }
+  return null
 }
 
 /** Read a dotted path off an object, tolerating a missing branch. */

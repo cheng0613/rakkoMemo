@@ -16,6 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { redactDeep, hitCount } from './redact.js'
+import { resolveBlobUrl } from './schema.js'
 
 /** Where archives live. User-level, so no project git can ever commit them. */
 export function archiveRoot(config) {
@@ -42,7 +43,7 @@ export function blobDir(config) {
  *
  * @returns {{file: string, turns: number, blobs: string[], redactions: number, bytes: number}}
  */
-export function writeArchive({ session, turns, config }) {
+export function writeArchive({ session, turns, config, blobStore = null, env = process.env }) {
   const file = transcriptPath(config, session)
   fs.mkdirSync(path.dirname(file), { recursive: true })
 
@@ -72,7 +73,7 @@ export function writeArchive({ session, turns, config }) {
     const parts = []
     for (const part of turn.parts) {
       if (part.kind === 'attachment') {
-        parts.push(archiveAttachment(part.attachment, config, blobs, hits))
+        parts.push(archiveAttachment(part.attachment, config, blobs, hits, blobStore, env))
         continue
       }
       const safe = { kind: part.kind }
@@ -117,13 +118,17 @@ export function writeArchive({ session, turns, config }) {
  * - `path+content` the transcript holds a full text snapshot. That snapshot is
  *                  what gets archived, because the file at `path` may have
  *                  changed or been deleted since.
+ * - `blobUrl`      the harness keeps the payload in its own content-addressed
+ *                  store and names it by URL. This is copied, because the store
+ *                  belongs to the harness and may be pruned on its own schedule
+ *                  - deleting the session is not the only way to lose the image.
  * - `path`         only a reference to the user's own project file. Not copied:
  *                  sessionbus never writes into a user project, and these can be
  *                  arbitrarily large. The path and hash are recorded so a later
  *                  agent can tell whether the file it finds is the one that was
  *                  read.
  */
-function archiveAttachment(attachment, config, blobs, hits) {
+function archiveAttachment(attachment, config, blobs, hits, blobStore, env) {
   if (!attachment) return { kind: 'attachment', missing: true }
 
   const record = {
@@ -135,6 +140,7 @@ function archiveAttachment(attachment, config, blobs, hits) {
     sha256: attachment.sha256 ?? null,
   }
   if (attachment.path) record.path = attachment.path
+  if (attachment.url) record.url = attachment.url
 
   if (attachment.source === 'inline' && attachment.data) {
     const buf = Buffer.from(attachment.data, 'base64')
@@ -153,10 +159,37 @@ function archiveAttachment(attachment, config, blobs, hits) {
     record.size = buf.length
     record.sha256 = written.sha256
     blobs.push(written.relPath)
+  } else if (attachment.source === 'blobUrl' && attachment.url) {
+    const resolved = resolveBlobUrl(attachment.url, blobStore, env)
+    if (!resolved) {
+      // The store no longer has it, or the manifest does not describe it. Keep
+      // the URL so the reference is visible; an attachment that cannot be read
+      // must never look like one that was simply absent.
+      record.unresolved = true
+    } else {
+      const buf = fs.readFileSync(resolved)
+      const written = writeBlob(config, buf, attachment)
+      record.blob = written.relPath
+      record.size = buf.length
+      // writeBlob hashes the bytes it writes, so this is the hash of what the
+      // archive actually holds - not the digest the harness put in the URL.
+      record.sha256 = written.sha256
+      blobs.push(written.relPath)
+      if (written.sha256 !== digestFromUrl(attachment.url)) {
+        record.urlDigestMismatch = true
+      }
+    }
   }
   // `path` and `unknown` deliberately produce no blob. See the note above.
 
   return record
+}
+
+/** The hex digest a `blobUrl` claims, or null when the URL carries none. */
+function digestFromUrl(url) {
+  const tail = String(url).slice(String(url).lastIndexOf('/') + 1)
+  const dot = tail.lastIndexOf('.')
+  return dot > 0 ? tail.slice(0, dot) : tail
 }
 
 /**
