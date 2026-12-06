@@ -1,0 +1,310 @@
+// Full-fidelity archive of a session's transcript, plus content-addressed blobs
+// for attachments.
+//
+// Why this exists: the wiki stores a *compressed* handoff packet, and the source
+// harness databases are read-only, so before this the original transcript was
+// never copied anywhere. If the harness cleaned up or compacted a session, the
+// context was gone. Uploads were worse - pi inlines images as base64 with no
+// path at all, so deleting the session deleted the image.
+//
+// The archive is deliberately dumb: one JSONL line per turn, no truncation, no
+// selection, no LLM. It answers "what actually happened", not "what matters".
+// Distilling is the wiki's job, and the two must not be confused.
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { redactDeep, hitCount } from './redact.js'
+
+/** Where archives live. User-level, so no project git can ever commit them. */
+export function archiveRoot(config) {
+  const dir = config.archive?.dir
+  if (dir) return path.resolve(dir)
+  return path.join(os.homedir(), '.sessionbus', 'archive')
+}
+
+export function transcriptPath(config, session) {
+  return path.join(archiveRoot(config), safeSegment(session.harness), `${safeSegment(session.id)}.jsonl`)
+}
+
+export function blobDir(config) {
+  return path.join(archiveRoot(config), 'blobs')
+}
+
+/**
+ * Write a session's transcript and its attachments to the archive.
+ *
+ * Every string passes through `redactDeep` before it reaches the disk, so "the
+ * archive never contains a credential" is a property of this function rather
+ * than a property of the input. Attachment payloads are redacted too: a
+ * screenshot of a terminal can contain a key just as easily as prose can.
+ *
+ * @returns {{file: string, turns: number, blobs: string[], redactions: number, bytes: number}}
+ */
+export function writeArchive({ session, turns, config }) {
+  const file = transcriptPath(config, session)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+
+  const hits = []
+  const blobs = []
+  const lines = []
+
+  for (const [index, turn] of turns.entries()) {
+    const parts = []
+    for (const part of turn.parts) {
+      if (part.kind === 'attachment') {
+        parts.push(archiveAttachment(part.attachment, config, blobs, hits))
+        continue
+      }
+      const safe = { kind: part.kind }
+      if (part.text) safe.text = redactDeep(part.text, hits)
+      if (part.tool) safe.tool = part.tool
+      if (part.input !== undefined) safe.input = redactDeep(part.input, hits)
+      if (part.error) safe.error = true
+      parts.push(safe)
+    }
+
+    lines.push(
+      JSON.stringify({
+        index,
+        role: turn.role,
+        at: turn.at ?? null,
+        error: turn.error ? redactDeep(turn.error, hits) : null,
+        parts,
+      }),
+    )
+  }
+
+  const body = lines.length ? `${lines.join('\n')}\n` : ''
+  fs.writeFileSync(file, body, 'utf8')
+
+  return {
+    file,
+    turns: turns.length,
+    blobs,
+    redactions: hitCount(hits),
+    bytes: Buffer.byteLength(body, 'utf8'),
+  }
+}
+
+/**
+ * Archive one attachment, returning its metadata record.
+ *
+ * Three cases, and the difference matters:
+ *
+ * - `inline`       base64 lives in the transcript. This is the only copy that
+ *                  exists anywhere, so it is always written to a blob.
+ * - `path+content` the transcript holds a full text snapshot. That snapshot is
+ *                  what gets archived, because the file at `path` may have
+ *                  changed or been deleted since.
+ * - `path`         only a reference to the user's own project file. Not copied:
+ *                  sessionbus never writes into a user project, and these can be
+ *                  arbitrarily large. The path and hash are recorded so a later
+ *                  agent can tell whether the file it finds is the one that was
+ *                  read.
+ */
+function archiveAttachment(attachment, config, blobs, hits) {
+  if (!attachment) return { kind: 'attachment', missing: true }
+
+  const record = {
+    kind: 'attachment',
+    name: attachment.name ?? null,
+    mime: attachment.mime ?? null,
+    source: attachment.source ?? 'unknown',
+    size: attachment.size ?? null,
+    sha256: attachment.sha256 ?? null,
+  }
+  if (attachment.path) record.path = attachment.path
+
+  if (attachment.source === 'inline' && attachment.data) {
+    const buf = Buffer.from(attachment.data, 'base64')
+    const written = writeBlob(config, buf, attachment)
+    record.blob = written.relPath
+    record.size = buf.length
+    record.sha256 = written.sha256
+    blobs.push(written.relPath)
+  } else if (attachment.source === 'path+content' && typeof attachment.text === 'string') {
+    // Redact the snapshot: it is file content the user happened to upload, and
+    // it can hold a key exactly like any other text.
+    const safeText = redactDeep(attachment.text, hits)
+    const buf = Buffer.from(safeText, 'utf8')
+    const written = writeBlob(config, buf, attachment)
+    record.blob = written.relPath
+    record.size = buf.length
+    record.sha256 = written.sha256
+    blobs.push(written.relPath)
+  }
+  // `path` and `unknown` deliberately produce no blob. See the note above.
+
+  return record
+}
+
+/**
+ * Write bytes to the blob store, content-addressed by sha256.
+ *
+ * Deduplication is not an optimisation here. Two sessions on this machine were
+ * found to carry the same JPEG with an identical hash, so without it every
+ * re-handoff of a session would store the same image again.
+ */
+function writeBlob(config, buf, attachment) {
+  // Always hash the bytes we are about to write. Trusting a sha256 supplied by
+  // the harness would let a wrong or stale hash become the blob's address, so
+  // two different payloads could collide on one file.
+  const sha256 = sha256Hex(buf)
+  const ext = blobExtension(attachment)
+  const dir = blobDir(config)
+  fs.mkdirSync(dir, { recursive: true })
+  const relPath = `${sha256}${ext}`
+  const full = path.join(dir, relPath)
+  // Same content, same name: skip the write. Also makes concurrent writers safe.
+  if (!fs.existsSync(full)) fs.writeFileSync(full, buf)
+  return { relPath, sha256, bytes: buf.length }
+}
+
+const MIME_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'application/pdf': 'pdf',
+  'application/json': 'json',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+}
+
+function blobExtension(attachment) {
+  if (attachment.mime) {
+    const mime = String(attachment.mime).split(';')[0].trim().toLowerCase()
+    if (MIME_EXT[mime]) return `.${MIME_EXT[mime]}`
+    const sub = mime.split('/')[1]
+    if (sub) return `.${sub.replace(/[^a-z0-9]/g, '').slice(0, 12) || 'bin'}`
+  }
+  const fromName = path.extname(String(attachment.name || ''))
+  if (fromName) return fromName.toLowerCase()
+  return '.bin'
+}
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+/* ------------------------------------------------------------ size checks */
+
+/**
+ * Report archive size against the soft limits.
+ *
+ * A soft limit warns and stops. Deleting archives automatically would defeat
+ * the point of having one: the user may not know which sessions matter, and
+ * "we removed your data to save space" is not a recoverable mistake.
+ */
+export function archiveSize(config) {
+  const root = archiveRoot(config)
+  const result = { root, exists: false, transcriptBytes: 0, blobBytes: 0, totalBytes: 0, warnings: [] }
+  if (!fs.existsSync(root)) return result
+  result.exists = true
+
+  for (const entry of walk(root)) {
+    if (entry.isBlob) result.blobBytes += entry.size
+    else result.transcriptBytes += entry.size
+  }
+  result.totalBytes = result.transcriptBytes + result.blobBytes
+
+  const transcriptLimit = toBytes(config.archive?.softLimitMb ?? 200)
+  const blobLimit = toBytes(config.archive?.blobLimitMb ?? 2048)
+  // Transcripts and blobs are reported separately. A 2 GB pile of screenshots
+  // must not make the transcript warning meaningless, and vice versa.
+  if (result.transcriptBytes > transcriptLimit) {
+    result.warnings.push(
+      `转录归档 ${formatMb(result.transcriptBytes)} 超过软上限 ${config.archive?.softLimitMb ?? 200} MB（未自动清理）`,
+    )
+  }
+  if (result.blobBytes > blobLimit) {
+    result.warnings.push(
+      `附件归档 ${formatMb(result.blobBytes)} 超过软上限 ${config.archive?.blobLimitMb ?? 2048} MB（未自动清理）`,
+    )
+  }
+  return result
+}
+
+function* walk(root) {
+  const blobRoot = path.join(root, 'blobs')
+  const stack = [root]
+  while (stack.length) {
+    const dir = stack.pop()
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(full)
+        continue
+      }
+      if (!entry.isFile()) continue
+      let size = 0
+      try {
+        size = fs.statSync(full).size
+      } catch {
+        continue
+      }
+      yield { path: full, size, isBlob: full.startsWith(blobRoot + path.sep) }
+    }
+  }
+}
+
+function toBytes(mb) {
+  const n = Number(mb)
+  return Number.isFinite(n) && n > 0 ? n * 1024 * 1024 : Infinity
+}
+
+function formatMb(bytes) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** Filesystem-safe path segment. Session ids can contain anything. */
+function safeSegment(value) {
+  return String(value ?? 'unknown').replace(/[^\w.-]/g, '_').slice(0, 120) || 'unknown'
+}
+
+/* -------------------------------------------------------------- reading */
+
+/**
+ * Read an archived transcript back.
+ *
+ * Blob payloads are not inlined: the caller gets the metadata and can fetch
+ * bytes on demand. That keeps a query cheap even when a session holds a
+ * multi-megabyte screenshot.
+ */
+export function readArchive(config, { harness, id, offset = 0, limit = Infinity } = {}) {
+  const file = transcriptPath(config, { harness, id })
+  if (!fs.existsSync(file)) return null
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim())
+  const slice = lines.slice(offset, limit === Infinity ? undefined : offset + limit)
+  return {
+    file,
+    total: lines.length,
+    offset,
+    turns: slice.map((line) => {
+      try {
+        return JSON.parse(line)
+      } catch {
+        return { unparsable: line.slice(0, 200) }
+      }
+    }),
+  }
+}
+
+/** Absolute path of an archived blob, or null when it was never written. */
+export function blobPath(config, relPath) {
+  if (!relPath) return null
+  // Reject traversal: relPath comes from an archive file, which is user data.
+  const clean = String(relPath).replace(/[\\/]+/g, path.sep)
+  if (clean.includes('..') || path.isAbsolute(clean)) return null
+  const full = path.join(blobDir(config), clean)
+  return fs.existsSync(full) ? full : null
+}

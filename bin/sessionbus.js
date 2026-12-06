@@ -11,6 +11,7 @@ import { buildPacket } from '../src/packet.js'
 import { Summarizer } from '../src/summarizer.js'
 import { inject } from '../src/inject.js'
 import { writeWiki, readWiki } from '../src/wiki.js'
+import { writeArchive, archiveSize } from '../src/archive.js'
 import { discoverClients, correlate } from '../src/clients.js'
 import { contextRatio } from '../src/schema.js'
 import { STATE_LABELS } from '../src/status.js'
@@ -216,6 +217,22 @@ async function handoff(opts) {
   if (wiki.redactions > 0) {
     console.log(`         redacted ${wiki.redactions} credential(s): ${wiki.redactedKinds.join(', ')}`)
   }
+
+  // The archive is also written before injection, for a stronger reason: the
+  // source session may be compacted or deleted at any moment, and the transcript
+  // exists nowhere else. Injection failing is recoverable; losing the transcript
+  // is not.
+  const archive = writeArchive({ session, turns, config })
+  console.log(`\narchive  ${archive.file}`)
+  console.log(`         ${archive.turns} turns, ${(archive.bytes / 1024).toFixed(1)} KB`)
+  if (archive.blobs.length > 0) {
+    console.log(`         ${archive.blobs.length} attachment blob(s) saved`)
+  }
+  if (archive.redactions > 0) {
+    console.log(`         redacted ${archive.redactions} credential(s)`)
+  }
+  const size = archiveSize(config)
+  for (const warning of size.warnings) console.log(`         ⚠ ${warning}`)
 
   const result = await inject({ target, session, markdown: packet.markdown, config })
   console.log(`\ntier     ${result.tier ?? 'none'}`)

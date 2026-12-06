@@ -86,7 +86,7 @@ node bin/sessionbus.js doctor            # 哪些 Harness 可读
 node bin/sessionbus.js scan              # 列出本机所有会话 + 正在运行的客户端
 node bin/sessionbus.js clients           # 只看客户端：端口、版本、HTTP 状态
 node bin/sessionbus.js serve             # 面板 + JSON API（默认 4317）
-node --test test/                        # 110 个测试
+node --test test/                        # 167 个测试
 
 # 桌面壳（托盘常驻 + 全局热键）
 npm run desktop
@@ -298,8 +298,32 @@ Cindy 能读文件，所以**它可以读 wiki**——只是不会自己知道 w
 全量归档 + 精简投递 + 按需查询（`relay_search` / `relay_archive`）的设计决策、
 实现顺序与已知缺陷见 [docs/ARCHIVE-QUERY-PLAN.md](docs/ARCHIVE-QUERY-PLAN.md)。
 
-当前状态：**计划阶段，尚未实现**。已知两个缺陷记录在该文档里：
+**进度**：第 1 步（全量归档）已完成；第 2–4 步（交接包瘦身、MCP 查询工具、
+`relay_wiki` section 参数）未实现。已知两个缺陷记录在该文档里：
 跨会话不累积（同项目多会话只转最后一个）、无关内容会被备份。
+
+## 归档
+
+`~/.sessionbus/archive/` 保存**完整**转录，与 wiki 的压缩包分开：
+
+```
+~/.sessionbus/archive/
+├── <harness>/<sessionId>.jsonl   ← 一行一个 turn，不截断、不筛选、不经 LLM
+└── blobs/<sha256>.<ext>          ← 附件，按内容哈希去重
+```
+
+归档在注入**之前**写入：注入失败可以重试，源会话被 compact 或删除则不可恢复。
+
+三种附件形态处理不同：
+
+| 形态 | 做法 | 理由 |
+| --- | --- | --- |
+| `inline`（pi 图片） | 解出存 blob | 转录是唯一副本，删会话即删图 |
+| `path+content`（Claude 文件） | 存内联快照 | 快照是当时所见；磁盘文件可能已改 |
+| `path`（工具读过项目文件） | **只记路径和哈希，不复制** | 不写用户项目，且可能很大 |
+
+体积上限是**软的**：转录 200 MB、blob 2 GB，超过只提醒，**从不自动删除**。
+自动删档会让归档失去意义——用户未必知道哪些会话重要。
 
 ## 归一化模型
 

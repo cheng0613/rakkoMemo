@@ -21,6 +21,18 @@ export const DEFAULT_CONFIG = {
     dir: null, // null = ~/.sessionbus/wiki
     maxSessionChars: 20000,
   },
+  // Full-fidelity archive. Transcripts and attachment blobs are counted
+  // separately because they differ by orders of magnitude: a pile of
+  // screenshots must not make the transcript warning meaningless.
+  // Both limits are soft - they warn and stop. Deleting archives automatically
+  // would defeat the point of having one, since the user may not know which
+  // sessions matter.
+  archive: {
+    dir: null, // null = ~/.sessionbus/archive
+    softLimitMb: 200,
+    blobLimitMb: 2048,
+    retentionDays: null, // null = keep forever
+  },
   inject: {
     opencode: { enabled: false, bin: 'opencode', port: 4599, startTimeoutMs: 30000, noReply: true },
     claude: { enabled: false, bin: 'claude' },
@@ -41,7 +53,7 @@ export function loadConfig(root) {
     throw new Error(`relay.config.json is not valid JSON: ${err.message}`)
   }
 
-  for (const section of ['summarizer', 'packet', 'wiki', 'inject']) {
+  for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject']) {
     if (!user[section] || typeof user[section] !== 'object') continue
     for (const [key, value] of Object.entries(user[section])) {
       if (key.startsWith('$')) continue
