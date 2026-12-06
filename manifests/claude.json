@@ -8,7 +8,10 @@
   },
   "sessions": {
     "scan": {
-      "include": ["user", "assistant"],
+      "include": [
+        "user",
+        "assistant"
+      ],
       "idPath": "sessionId",
       "titlePath": "session.title",
       "cwdPath": "cwd",
@@ -20,9 +23,36 @@
     }
   },
   "messages": {
-    "include": ["user", "assistant"],
+    "include": [
+      "user",
+      "assistant",
+      "attachment"
+    ],
     "rolePath": "message.role",
     "contentPath": "message.content",
-    "atPath": "timestamp"
+    "atPath": "timestamp",
+    "attachments": {
+      "types": {
+        "file": {
+          "source": "path+content",
+          "namePath": "filename",
+          "pathPath": "content.file.filePath",
+          "textPath": "content.file.content"
+        }
+      }
+    },
+    "attachmentRows": {
+      "rowType": "attachment",
+      "payloadPath": "attachment",
+      "roleField": "renderedRole",
+      "types": {
+        "file": {
+          "source": "path+content",
+          "namePath": "filename",
+          "pathPath": "content.file.filePath",
+          "textPath": "content.file.content"
+        }
+      }
+    }
   }
 }

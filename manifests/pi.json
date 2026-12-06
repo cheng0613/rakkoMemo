@@ -11,7 +11,9 @@
   },
   "sessions": {
     "scan": {
-      "include": ["message"],
+      "include": [
+        "message"
+      ],
       "idPath": "id",
       "titlePath": "session.title",
       "cwdPath": "cwd",
@@ -22,13 +24,24 @@
     }
   },
   "messages": {
-    "include": ["message"],
+    "include": [
+      "message"
+    ],
     "rolePath": "message.role",
     "contentPath": "message.content",
     "atPath": "timestamp",
     "roleMap": {
       "toolResult": "tool",
       "system": "system"
+    },
+    "attachments": {
+      "types": {
+        "image": {
+          "source": "inline",
+          "dataPath": "data",
+          "mimePath": "mimeType"
+        }
+      }
     }
   }
 }

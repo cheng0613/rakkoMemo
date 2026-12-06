@@ -258,6 +258,8 @@ function firstUserText(rows) {
   for (const row of rows) {
     const message = row.message
     if (!message || message.role !== 'user') continue
+    // No attachment declaration here on purpose: this only derives a title, and
+    // a base64 payload must never end up in one.
     const parts = partsFromContent(message.content, 'user')
     const text = parts.find((part) => part.kind === 'user')?.text
     if (text) return text.replace(/\s+/g, ' ').trim()
@@ -477,6 +479,22 @@ function cwdFromMessages(msgDir, pattern) {
 function rowsToTurns(rows, spec, maxTurns) {
   const turns = []
   for (const row of rows) {
+    // Some harnesses record an upload as its own row rather than as a block
+    // inside a message (Claude writes `type: "attachment"` lines). The manifest
+    // declares where to look; without this those rows were filtered out by
+    // `include` and every uploaded document vanished from the transcript.
+    const fromRow = spec.attachmentRows ? attachmentRowParts(row, spec.attachmentRows) : null
+    if (fromRow) {
+      turns.push({
+        role: fromRow.role,
+        rawRole: row.type,
+        at: toEpoch(pick(row, spec.atPath)),
+        error: pick(row, spec.errorPath),
+        parts: fromRow.parts,
+      })
+      continue
+    }
+
     const role = pick(row, spec.rolePath) ?? row.role
     const turnRole = spec.roleMap?.[role] ?? normalizeRole(role)
     if (turnRole === 'meta' && !spec.keepMeta) continue
@@ -494,6 +512,35 @@ function rowsToTurns(rows, spec, maxTurns) {
   }
   if (turns.length > maxTurns) return turns.slice(-maxTurns)
   return turns
+}
+
+/**
+ * Recognise a standalone attachment row and turn it into parts.
+ *
+ * `spec.rowType` names the line type (e.g. "attachment"); `spec.payloadPath`
+ * points at the object holding the attachment. `spec.types` then selects which
+ * payload types are real uploads - Claude also uses this row type for
+ * `environment` and `model` bookkeeping, which are not attachments and must not
+ * be archived as blobs.
+ */
+function attachmentRowParts(row, spec) {
+  if (String(row.type || '') !== spec.rowType) return null
+  const payload = spec.payloadPath ? pick(row, spec.payloadPath) : row
+  if (!payload || typeof payload !== 'object') return null
+
+  const payloadType = String(payload.type || '')
+  const declared = spec.types?.[payloadType]
+  if (!declared) return null
+
+  // Reuse the public block parser by handing it the payload with its own type.
+  // This keeps a single implementation for both "block in a message" and "row of
+  // its own", rather than two paths that can drift apart.
+  const parts = partsFromContent([{ ...payload, type: payloadType }], spec.role ?? 'user', { types: { [payloadType]: declared } })
+  const part = parts.find((candidate) => candidate.kind === 'attachment')
+  if (!part) return null
+
+  const role = row[spec.roleField ?? 'renderedRole'] || spec.role || 'user'
+  return { role: normalizeRole(role), parts: [part] }
 }
 
 /**
@@ -539,44 +586,45 @@ function groupedTurns(rows, spec, maxTurns) {
  *   { kind: 'opencode' } - {type:'text'|'reasoning'|'tool'|'patch'|...}
  */
 function partsForRow(content, role, spec) {
-  if (spec.envelope === 'cindy') return cindyParts(content, role)
-  if (spec.envelope === 'opencode') return opencodeParts(content, role)
-  if (spec.envelope === 'openai') return openaiParts(content, role)
+  const attachments = spec.attachments
+  if (spec.envelope === 'cindy') return cindyParts(content, role, attachments)
+  if (spec.envelope === 'opencode') return opencodeParts(content, role, attachments)
+  if (spec.envelope === 'openai') return openaiParts(content, role, attachments)
   if (typeof content === 'string') {
     // A JSON-encoded payload inside a text column is common; try to unwrap.
     const trimmed = content.trim()
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return partsFromContent(JSON.parse(trimmed), role)
+        return partsFromContent(JSON.parse(trimmed), role, attachments)
       } catch {
         /* fall through to plain text */
       }
     }
-    return partsFromContent(content, role)
+    return partsFromContent(content, role, attachments)
   }
-  return partsFromContent(content, role)
+  return partsFromContent(content, role, attachments)
 }
 
 /** OpenCode part envelopes. */
-function opencodeParts(content, role) {
+function opencodeParts(content, role, attachments) {
   if (content === null || content === undefined) return []
   if (typeof content === 'string') {
     const trimmed = content.trim()
     if (trimmed.startsWith('{')) {
       try {
-        return opencodeParts(JSON.parse(trimmed), role)
+        return opencodeParts(JSON.parse(trimmed), role, attachments)
       } catch {
-        return partsFromContent(content, role)
+        return partsFromContent(content, role, attachments)
       }
     }
-    return partsFromContent(content, role)
+    return partsFromContent(content, role, attachments)
   }
-  if (Array.isArray(content)) return content.flatMap((item) => opencodeParts(item, role))
+  if (Array.isArray(content)) return content.flatMap((item) => opencodeParts(item, role, attachments))
   if (typeof content !== 'object') return []
 
   switch (content.type) {
     case 'text':
-      return partsFromContent(content.text, role)
+      return partsFromContent(content.text, role, attachments)
     case 'reasoning':
       return [makePart('reasoning', { text: content.text })]
     case 'tool': {
@@ -612,44 +660,44 @@ function opencodeParts(content, role) {
  *
  * Also used for `role: 'tool'` messages, whose blocks are `tool-result`.
  */
-function openaiParts(content, role) {
+function openaiParts(content, role, attachments) {
   if (content === null || content === undefined) return []
   if (typeof content === 'string') {
     const trimmed = content.trim()
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return openaiParts(JSON.parse(trimmed), role)
+        return openaiParts(JSON.parse(trimmed), role, attachments)
       } catch {
-        return partsFromContent(content, role)
+        return partsFromContent(content, role, attachments)
       }
     }
-    return partsFromContent(content, role)
+    return partsFromContent(content, role, attachments)
   }
-  if (Array.isArray(content)) return partsFromContent(content, role)
+  if (Array.isArray(content)) return partsFromContent(content, role, attachments)
   if (typeof content !== 'object') return []
 
-  if (Array.isArray(content.content)) return partsFromContent(content.content, role)
+  if (Array.isArray(content.content)) return partsFromContent(content.content, role, attachments)
   // Some payloads inline a single string rather than a block array.
-  if (typeof content.content === 'string') return partsFromContent(content.content, role)
+  if (typeof content.content === 'string') return partsFromContent(content.content, role, attachments)
   // Not an envelope after all; let the generic block parser decide.
-  return partsFromContent(content, role)
+  return partsFromContent(content, role, attachments)
 }
 
-function cindyParts(content, role) {
+function cindyParts(content, role, attachments) {
   if (content === null || content === undefined) return []
   if (typeof content === 'string') {
     const trimmed = content.trim()
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return cindyParts(JSON.parse(trimmed), role)
+        return cindyParts(JSON.parse(trimmed), role, attachments)
       } catch {
-        return partsFromContent(content, role)
+        return partsFromContent(content, role, attachments)
       }
     }
-    return partsFromContent(content, role)
+    return partsFromContent(content, role, attachments)
   }
   if (Array.isArray(content)) {
-    return content.flatMap((item) => cindyParts(item, role))
+    return content.flatMap((item) => cindyParts(item, role, attachments))
   }
   if (typeof content !== 'object') return []
 
@@ -676,7 +724,7 @@ function cindyParts(content, role) {
     ]
   }
   if (typeof content.text === 'string') {
-    return partsFromContent(content.text, role)
+    return partsFromContent(content.text, role, attachments)
   }
   if (content.questions || content.answers) {
     return [makePart('meta', { text: stringifyContent(content) })]
@@ -684,7 +732,7 @@ function cindyParts(content, role) {
   if (content.handoff) {
     return [makePart('meta', { text: truncate(content.handoff, 4000) })]
   }
-  return partsFromContent(content, role)
+  return partsFromContent(content, role, attachments)
 }
 
 /** Apply a manifest's `map` block to a row, producing a Session. */
