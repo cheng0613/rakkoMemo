@@ -188,7 +188,11 @@ export class Store {
   turnsFor(key, { maxTurns = 400 } = {}) {
     const entry = this.byKey.get(key)
     if (!entry) return null
-    const cacheKey = `${key}@${entry.session.updatedAt ?? 0}`
+    // maxTurns belongs in the cache key. Without it, a caller asking for the
+    // full transcript would be served a truncated cache entry built by an
+    // earlier bounded read - which is exactly how the archive silently lost
+    // turns.
+    const cacheKey = `${key}@${entry.session.updatedAt ?? 0}@${maxTurns}`
     if (this._turnCache?.key === cacheKey) return this._turnCache.turns
     const turns = readTurns(entry.manifest, entry.session, { maxTurns })
     this._turnCache = { key: cacheKey, turns }

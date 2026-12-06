@@ -50,6 +50,24 @@ export function writeArchive({ session, turns, config }) {
   const blobs = []
   const lines = []
 
+  // A header line carrying session metadata. Without it a search cannot filter
+  // by project, because cwd is a property of the session and not of any turn -
+  // and a `project` filter that silently matched turn text instead would return
+  // wrong results rather than an error.
+  lines.push(
+    JSON.stringify({
+      type: 'header',
+      harness: session.harness,
+      id: session.id,
+      title: session.title ? redactDeep(session.title, hits) : null,
+      cwd: session.cwd ? redactDeep(session.cwd, hits) : null,
+      model: session.model ?? null,
+      engine: session.engine ?? null,
+      archivedAt: new Date().toISOString(),
+      turns: turns.length,
+    }),
+  )
+
   for (const [index, turn] of turns.entries()) {
     const parts = []
     for (const part of turn.parts) {
@@ -67,6 +85,7 @@ export function writeArchive({ session, turns, config }) {
 
     lines.push(
       JSON.stringify({
+        type: 'turn',
         index,
         role: turn.role,
         at: turn.at ?? null,
@@ -284,10 +303,28 @@ export function readArchive(config, { harness, id, offset = 0, limit = Infinity 
   const file = transcriptPath(config, { harness, id })
   if (!fs.existsSync(file)) return null
   const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim())
-  const slice = lines.slice(offset, limit === Infinity ? undefined : offset + limit)
+
+  // The first line is a session header, not a turn. Counting it as one would
+  // shift every turn index by one and break the positions relay_search reports.
+  let header = null
+  const turnLines = []
+  for (const line of lines) {
+    let parsed
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      turnLines.push(line)
+      continue
+    }
+    if (parsed?.type === 'header') header = parsed
+    else turnLines.push(line)
+  }
+
+  const slice = turnLines.slice(offset, limit === Infinity ? undefined : offset + limit)
   return {
     file,
-    total: lines.length,
+    header,
+    total: turnLines.length,
     offset,
     turns: slice.map((line) => {
       try {

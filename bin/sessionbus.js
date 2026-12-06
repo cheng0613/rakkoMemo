@@ -181,12 +181,17 @@ async function handoff(opts) {
   }
 
   const { raw, ...session } = entry.session
+  // The archive needs every turn, so it reads with no limit. The packet and the
+  // summarizer keep the bounded read: they are meant to be small, and feeding a
+  // 4000-turn transcript to a model would only waste tokens. Reading twice is
+  // deliberate - one shape for fidelity, another for delivery.
   const turns = store.turnsFor(key) || []
+  const fullTurns = store.turnsFor(key, { maxTurns: Infinity }) || turns
   const summarizer = new Summarizer(config)
 
   console.log(`source   ${session.harness} ${session.id}`)
   console.log(`target   ${target}`)
-  console.log(`turns    ${turns.length}`)
+  console.log(`turns    ${turns.length}${fullTurns.length > turns.length ? ` (archiving all ${fullTurns.length})` : ''}`)
   console.log(`summary  ${summarizer.available ? 'LLM' : 'deterministic fallback (no provider configured)'}`)
   console.log('')
 
@@ -222,7 +227,7 @@ async function handoff(opts) {
   // source session may be compacted or deleted at any moment, and the transcript
   // exists nowhere else. Injection failing is recoverable; losing the transcript
   // is not.
-  const archive = writeArchive({ session, turns, config })
+  const archive = writeArchive({ session, turns: fullTurns, config })
   console.log(`\narchive  ${archive.file}`)
   console.log(`         ${archive.turns} turns, ${(archive.bytes / 1024).toFixed(1)} KB`)
   if (archive.blobs.length > 0) {

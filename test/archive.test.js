@@ -95,7 +95,7 @@ test('a secret inside an uploaded text snapshot is redacted too', () => {
     },
   ]
   const result = writeArchive({ session: SESSION, turns, config })
-  const blob = blobPath(config, JSON.parse(fs.readFileSync(result.file, 'utf8').trim()).parts[0].blob)
+  const blob = blobPath(config, readArchive(config, SESSION).turns[0].parts[0].blob)
   const blobText = fs.readFileSync(blob, 'utf8')
   assert.ok(!blobText.includes('sk-zzzzzzzzzzzzzzzzzzzzzz'), 'blob must be redacted')
   fs.rmSync(dir, { recursive: true, force: true })
@@ -107,7 +107,7 @@ test('an inline image is written to a blob and not inlined into the transcript',
   const raw = fs.readFileSync(result.file, 'utf8')
 
   assert.equal(result.blobs.length, 1)
-  const record = JSON.parse(raw.trim()).parts[0]
+  const record = readArchive(config, SESSION).turns[0].parts[0]
   assert.ok(record.blob, 'the transcript must reference the blob')
   assert.ok(!raw.includes(INLINE_IMAGE.attachment.data.slice(0, 40)), 'payload must not be inlined')
 
@@ -122,7 +122,7 @@ test('a path+content attachment archives the snapshot, not the live file', () =>
   // is the snapshot of what the agent actually saw.
   const { dir, config } = tmpConfig()
   const result = writeArchive({ session: SESSION, turns: [{ role: 'user', at: 1, parts: [PATH_AND_TEXT] }], config })
-  const record = JSON.parse(fs.readFileSync(result.file, 'utf8').trim()).parts[0]
+  const record = readArchive(config, SESSION).turns[0].parts[0]
   assert.equal(record.source, 'path+content')
   assert.equal(record.path, 'C:\\Users\\Cheng\\Desktop\\plan.md')
   assert.equal(fs.readFileSync(blobPath(config, record.blob), 'utf8'), '# Plan\nbody')
@@ -135,7 +135,7 @@ test('a path-only attachment is never copied', () => {
   const { dir, config } = tmpConfig()
   const result = writeArchive({ session: SESSION, turns: [{ role: 'user', at: 1, parts: [PATH_ONLY] }], config })
   assert.equal(result.blobs.length, 0, 'no blob for a path-only reference')
-  const record = JSON.parse(fs.readFileSync(result.file, 'utf8').trim()).parts[0]
+  const record = readArchive(config, SESSION).turns[0].parts[0]
   assert.equal(record.blob, undefined)
   assert.equal(record.path, 'C:\\project\\big.bin', 'the path is still recorded')
   fs.rmSync(dir, { recursive: true, force: true })
@@ -165,7 +165,7 @@ test('a wrong sha256 from the harness cannot become the blob address', () => {
     attachment: { name: 'a.jpg', mime: 'image/jpeg', source: 'inline', sha256: 'deadbeef', data: Buffer.alloc(10, 1).toString('base64') },
   }
   const result = writeArchive({ session: SESSION, turns: [{ role: 'user', at: 1, parts: [bogus] }], config })
-  const record = JSON.parse(fs.readFileSync(result.file, 'utf8').trim()).parts[0]
+  const record = readArchive(config, SESSION).turns[0].parts[0]
   assert.notEqual(record.blob, 'deadbeef.jpg')
   assert.match(record.blob, /^[0-9a-f]{64}\.jpg$/)
   fs.rmSync(dir, { recursive: true, force: true })

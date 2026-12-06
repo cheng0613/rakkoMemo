@@ -358,11 +358,14 @@ const TOOLS = [
           try {
             bytes = fs.statSync(full).size
             const lines = fs.readFileSync(full, 'utf8').split('\n').filter((l) => l.trim())
-            turns = lines.length
             for (const line of lines) {
               try {
-                const turn = JSON.parse(line)
-                for (const p of turn.parts || []) if (p.kind === 'attachment' && p.name) attachments.push(p.name)
+                const parsed = JSON.parse(line)
+                // The header is session metadata, not a turn. Counting it would
+                // overstate every session by one.
+                if (parsed?.type === 'header') continue
+                turns += 1
+                for (const p of parsed.parts || []) if (p.kind === 'attachment' && p.name) attachments.push(p.name)
               } catch {
                 /* a bad line must not hide the session */
               }

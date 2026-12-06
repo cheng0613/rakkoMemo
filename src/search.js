@@ -61,6 +61,12 @@ export function searchArchive(config, { query, harness, project, limit = DEFAULT
       continue
     }
 
+    // The header carries session-level facts. A project filter has to read it:
+    // cwd belongs to the session, not to any turn, so matching turn text would
+    // quietly return the wrong sessions instead of reporting that it cannot.
+    const header = readHeader(lines)
+    if (project && !sessionMatchesProject(header, file, project)) continue
+
     for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue
       let turn
@@ -69,8 +75,8 @@ export function searchArchive(config, { query, harness, project, limit = DEFAULT
       } catch {
         continue
       }
+      if (turn.type === 'header') continue
       scanned += 1
-      if (project && !matchesProject(turn, file, project)) continue
 
       const hit = matchTurn(turn, terms)
       if (!hit) continue
@@ -186,12 +192,37 @@ function snippetAround(text, index, terms) {
   return snippet
 }
 
-function matchesProject(turn, file, project) {
-  // The archive records cwd on the session, not on each turn, so fall back to
-  // matching the session id or any path mentioned in the turn.
+/** First line of an archive file, when it is a session header. */
+function readHeader(lines) {
+  for (const line of lines) {
+    if (!line.trim()) continue
+    try {
+      const parsed = JSON.parse(line)
+      return parsed?.type === 'header' ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * Does this session belong to the named project?
+ *
+ * Matches against the session's own cwd and title. Deliberately does *not* fall
+ * back to scanning turn text: a session that merely mentions another project's
+ * path is not that project, and a loose match would return confidently wrong
+ * results. An archive written before headers existed has no cwd to match, so it
+ * is excluded rather than guessed at.
+ */
+function sessionMatchesProject(header, file, project) {
   const needle = String(project).toLowerCase()
-  if (file.toLowerCase().includes(needle)) return true
-  return turnText(turn).toLowerCase().includes(needle)
+  if (!needle) return true
+  if (!header) return false
+  const cwd = String(header.cwd ?? '').toLowerCase()
+  const title = String(header.title ?? '').toLowerCase()
+  const slug = cwd.split(/[\\/]/).filter(Boolean).pop() ?? ''
+  return cwd.includes(needle) || title.includes(needle) || slug.includes(needle)
 }
 
 function* transcriptFiles(root, harness) {
@@ -252,7 +283,24 @@ export function readArchivedTurns(config, { harness, session, around, before = 2
     return null
   }
 
-  const total = lines.length
+  // Drop the header before indexing, so turn numbers match what relay_search
+  // reported. Including it would shift every position by one.
+  let header = null
+  const turnLines = []
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line)
+      if (parsed?.type === 'header') {
+        header = parsed
+        continue
+      }
+    } catch {
+      /* keep unparsable lines so they can be reported */
+    }
+    turnLines.push(line)
+  }
+
+  const total = turnLines.length
   let start = 0
   let end = total
 
@@ -264,7 +312,7 @@ export function readArchivedTurns(config, { harness, session, around, before = 2
   }
 
   const turns = []
-  for (const line of lines.slice(start, end)) {
+  for (const line of turnLines.slice(start, end)) {
     try {
       turns.push(JSON.parse(line))
     } catch {
@@ -272,7 +320,7 @@ export function readArchivedTurns(config, { harness, session, around, before = 2
     }
   }
 
-  return { file, total, start, end, turns }
+  return { file, header, total, start, end, turns }
 }
 
 function safeSegment(value) {

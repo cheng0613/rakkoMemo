@@ -52,68 +52,56 @@
 
 ## 实现顺序
 
+**顺序原则：先能查，再敢删。** 任何「减少投递内容」的动作都必须排在查询通道就位之后 ——
+否则删掉的是唯一副本，而不是冗余。下面的顺序按这条原则排定。
+
 ### 1. 全量归档（JSONL）
 
 **状态**：✅ 已实现（`src/archive.js`，18 个测试）
 
 - handoff 时把脱敏后的完整转录写入 `~/.sessionbus/archive/<harness>/<sessionId>.jsonl`
 - 每行一个 JSON 记录，一行一个 turn，**不做任何截断或筛选**
+- **首行是 session header**（`type: "header"`）：`cwd` / `title` / `model` / `turns`。
+  没有它 `relay_search` 的 `project` 过滤就没有依据 —— cwd 是会话属性，不属于任何 turn
 - 记录保留原始字段：`role` / `at` / `error` / `parts[]`，便于按 turn 定位
-- 写入前强制 `redactDeep()`，与交接包同一路径
+- 写入前强制 `redactDeep()`，与交接包同一路径（header 的 title / cwd 同样脱敏）
 - **默认不删**；超过 200 MB 软上限时**只提醒，不自动清理**
 
-配置项（待加入 `DEFAULT_CONFIG`）：
+> 归档必须用**无上限**读取（`maxTurns: Infinity`），不能用 `store.turnsFor(key)` 的默认
+> 400 上限——那个上限是为投递设计的。早期实现没区分两者，432 条消息的会话被截成 400 轮
+> 归档，且 `turnsFor` 的缓存键不含 `maxTurns`，导致先读有界再读无界会拿到有界缓存。
+> 现已修复，并由 `test/archive-audit.test.js` 固定：归档不得含截断标记。
+
+配置项（已加入 `src/config.js` 的 `DEFAULT_CONFIG`）：
 
 ```js
 archive: {
   dir: null,              // null = ~/.sessionbus/archive
-  softLimitMb: 200,       // 超过则提醒，不自动删
-  retentionDays: null,    // null = 永久保留；设数字才启用过期清理
+  softLimitMb: 200,       // 转录软上限，超过则提醒，不自动删
+  blobLimitMb: 2048,      // 附件 blob 软上限，与转录分开计量
+  retentionDays: null,    // ⚠ 仅占位，尚无实现；不要设为数字
 }
 ```
 
 理由：200 MB 约等于 1000–2000 个会话，普通使用几年内不会触及。
 **软上限是提醒而非硬限** —— 自动删档会让「归档」失去意义，而用户可能并不清楚哪些该留。
 
-### 2. 交接包瘦身 + 「如何深入」段
-
-**状态**：未实现 · 依赖第 1 条（已完成）
-
-交接包从「尽量全」改成「索引卡」：
-
-| 章节 | 目标规模 | 变化 |
-| --- | --- | --- |
-| 目标 | 2–3 句 | 不变 |
-| 已定决策 | ≤ 8 条，每条一行 | 不变 |
-| 当前状态 | ≤ 5 行 | 不变 |
-| 未完成 | ≤ 5 条 | 不变 |
-| 注意事项 | ≤ 4 条 | 不变 |
-| 代码状态 | git 摘要 | 不变 |
-| 工具使用 | 计数 + 最近失败 | 不变 |
-| 关键原文 | 6 轮 → **2–3 轮**，只留决策性原文 | 缩减 |
-| **如何深入** | 新增 | 查询入口 |
-
-新增章节示例：
-
-```markdown
-## 如何深入
-
-完整原始会话已归档（未压缩）。按需查询，不要一次性读取：
-
-- relay_search(query="...", project="sessionBus-76ln7c")
-- relay_archive(session="cindy:4610fe50", around="electron")
-
-归档位置：~/.sessionbus/archive/cindy/4610fe50-....jsonl
-```
-
-同时去掉交接包里重复的计划复述（`## Plan:` / `## 计划：` 章节在长会话里常出现多次）。
-
-### 3. MCP 查询工具
+### 2. MCP 查询工具
 
 **状态**：✅ 已实现（`src/search.js` + `apps/mcp/server.mjs`，29 个测试）
 
-当前 MCP 只有 3 个工具（`relay_status` / `relay_wiki` / `relay_note`），
-`readWiki()` 只读 `INDEX.md` 和 `projects/*.md`，**够不到归档，也没有检索**。
+**为什么排在第 3 条之前**：交接包瘦身要做的事是「删内容」——把关键原文从 6 轮压到
+2–3 轮。在没有任何查询通道的时候，那 3 轮删掉的原文就是**唯一副本**，删了就是永久损失。
+`relay_search` 一旦可用，同样的删除才仅仅是「不再预载」，而不是「丢掉」。
+所以本条的完成是第 3 条的**前置条件**，不是它的后续补强。
+
+这也说明第 2 层（wiki）和第 1 层（archive）的分工：提炼层负责把 Agent 送上正确的路，
+查询层负责让它在细节上不再依赖提炼层的准确性。**投递物的准确性上限由提炼质量决定，
+但交接后的可靠下限由查询通道决定。**
+
+在此之前 MCP 只有 3 个工具（`relay_status` / `relay_wiki` / `relay_note`），
+`readWiki()` 只读 `INDEX.md` 和 `projects/*.md`，**够不到归档，也没有检索** ——
+第 1 条已经把原始转录完整写盘了，但没有一条通道能把它读回来。本条补的就是这个缺口。
 
 新增（已实现）：
 
@@ -133,27 +121,75 @@ relay_archive_list { harness? }
 
 - **AND 而非 OR**：所有 term 必须在同一 turn 出现。OR 会让「为什么选 Electron」
   被每个含「为什么」的 turn 淹没。
+- **`project` 按 session header 的 cwd / title 过滤，不扫 turn 文本**。
+  早期实现因为归档没存 cwd，只能拿 project 字符串去匹配 turn 文本和文件名 ——
+  结果是**静默错误**：一个属于 A 项目但提到 B 路径的会话会被当成 B 项目。
+  现在无法确认归属的会话（无 header / 无 cwd）被**排除**，而不是猜测。
 - **片段而非整轮**：返回命中处约 160 字符窗口，不是整个 turn。
 - **附件名可搜**，但 payload 永不出现在片段里。
 - **坏行不中断扫描**：单行 JSON 损坏不影响其余结果。
 
 并给 `relay_wiki` 加 `section` 参数（`decisions` / `pending` / `state`），
-避免整页灌给 Agent。
+避免整页灌给 Agent —— 这条尚未实现，见第 4 条。
 
 **检索实现：关键词 + 片段定位**
 
 - 逐行扫描归档 JSONL，对每行文本做大小写不敏感的词频匹配
 - 命中后返回该 turn 的上下文窗口（前后各 1–2 turn）而非整段
-- 排序：命中词数 × 词频衰减；标题/决策类字段加权
+- 排序：命中词数 + role 加权（user +1 / assistant +0.5）
 - **不引入 embedding**：无新依赖、离线可用、无索引体积、无 provider 成本
 - 已知局限：同义表达（`Electron` vs `桌面壳`）无法匹配。
   后续若要提升召回，再引入向量检索作为**可选增强**，不改变接口
+
+### 3. 交接包瘦身 + 「如何深入」段
+
+**状态**：未实现 · 依赖第 1 条（已实现）、第 2 条（已实现）
+
+**这是唯一一条「删内容」的改动，所以它必须排在最后。** 交接包里原有的关键原文是
+A 会话里唯一被预载的部分；第 1 条归档和第 2 条查询都就位之后，删减才等价于
+「从预载改成按需取」，否则等价于「删除」。这一条做完，投递物才真正变成索引卡。
+
+交接包从「尽量全」改成「索引卡」：
+
+| 章节 | 目标规模 | 变化 |
+| --- | --- | --- |
+| 目标 | 2–3 句 | 不变 |
+| 已定决策 | ≤ 8 条，每条一行 | 不变 |
+| 当前状态 | ≤ 5 行 | 不变 |
+| 未完成 | ≤ 5 条 | 不变 |
+| 注意事项 | ≤ 4 条 | 不变 |
+| 代码状态 | git 摘要 | 不变 |
+| 工具使用 | 计数 + 最近失败 | 不变 |
+| 关键原文 | 6 轮 → **2–3 轮**，只留决策性原文 | 缩减（依赖第 2 条兜底） |
+| **如何深入** | 新增 | 查询入口 |
+
+新增章节示例（**调用形式必须与第 2 条已实现的签名一致**，否则 B Agent 照着卡片调用会失败）：
+
+```markdown
+## 如何深入
+
+完整原始会话已归档（未压缩）。按需查询，不要一次性读取：
+
+- relay_search(query="electron", harness="cindy")
+- relay_archive 以 relay_search 返回的 session / turn 为参数
+- 不确定有哪些会话时，先 relay_archive_list()
+
+归档位置：~/.sessionbus/archive/cindy/4610fe50-....jsonl
+```
+
+> 最初写的示例是 `relay_archive(session="cindy:4610fe50", around="electron")` ——
+> `around` 实际取的是 **turn 号（number）**，不是关键词；`project` 确实可以作为
+> `relay_search` 的过滤维度（"sessions mentioning this path or name"）。
+> 计划里的示例必须跟着代码走，否则会误导下一个接手的人。
+
+同时去掉交接包里重复的计划复述（`## Plan:` / `## 计划：` 章节在长会话里常出现多次）。
 
 ### 4. `relay_wiki` 加 section 参数
 
 **状态**：未实现
 
-让 Agent 只取需要的部分，而不是整页。
+让 Agent 只取需要的部分，而不是整页。这条可以晚于第 3 条 —— 它只影响 wiki 页面的
+读取体积，不涉及任何删除，是纯粹的增量优化。
 
 ## 后续增强（暂不实现，记录理由）
 
@@ -198,7 +234,7 @@ handoff 时按 `cwd` 找出该项目所有会话，喂给 LLM 的转录从 1 个
 | --- | --- | --- | --- |
 | 1 | 跨会话不累积：只读单会话，wiki 项目页整页覆盖 | 同项目多会话只转最后一个，前序决策全丢 | 见「跨会话聚合」 |
 | 2 | 无关内容被备份：`scoreTurn()` 对 user turn 无条件加分 | 噪声挤占关键原文名额 | 见「相关性过滤」 |
-| 3 | 超长会话中间段机械截断（头 35% / 尾 65%） | 不是智能压缩，中间决策可能丢 | 全量归档后，此问题转为「投递层取舍」，可接受 |
+| 3 | 超长会话中间段机械截断（头 35% / 尾 65%） | 不是智能压缩，中间决策可能丢 | 全量归档后转为「投递层取舍」，可接受；进一步缩小交接包（第 3 条）须在第 2 条查询通道就位后进行 |
 
 ## 安全边界（不变）
 
@@ -213,7 +249,9 @@ handoff 时按 `cwd` 找出该项目所有会话，喂给 LLM 的转录从 1 个
 | 路径 | 作用 |
 | --- | --- |
 | `src/redact.js` | 脱敏，归档与交接包共用 |
-| `src/packet.js` | `buildPacket` / `pickInformativeTurns` / `renderTranscript` |
-| `src/wiki.js` | `wikiRoot` / `renderProjectPage` / `writeWiki` / `readWiki` |
-| `src/config.js` | `DEFAULT_CONFIG`（待加 `archive` 段） |
-| `apps/mcp/server.mjs` | MCP 工具（待加 `relay_search` / `relay_archive`） |
+| `src/archive.js` | 归档写入 / 列出 / 读取（第 1 条，已实现） |
+| `src/search.js` | 关键词 + 片段检索（第 2 条，已实现） |
+| `apps/mcp/server.mjs` | MCP 工具：`relay_search` / `relay_archive` / `relay_archive_list` 已实现；`relay_wiki(section)` 待实现 |
+| `src/packet.js` | `buildPacket` / `pickInformativeTurns` / `renderTranscript`（第 3 条在此改） |
+| `src/wiki.js` | `wikiRoot` / `renderProjectPage` / `writeWiki` / `readWiki`（第 4 条在此改） |
+| `src/config.js` | `DEFAULT_CONFIG`（`archive` 段已加入） |
