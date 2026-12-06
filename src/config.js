@@ -44,31 +44,40 @@ export const DEFAULT_CONFIG = {
 export function loadConfig(root) {
   const file = path.join(root, 'relay.config.json')
   const config = structuredClone(DEFAULT_CONFIG)
-  if (!fs.existsSync(file)) return { config, file: null, loaded: false }
+  let loaded = false
 
-  let user
-  try {
-    user = JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch (err) {
-    throw new Error(`relay.config.json is not valid JSON: ${err.message}`)
-  }
+  if (fs.existsSync(file)) {
+    let user
+    try {
+      user = JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch (err) {
+      throw new Error(`relay.config.json is not valid JSON: ${err.message}`)
+    }
 
-  for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject']) {
-    if (!user[section] || typeof user[section] !== 'object') continue
-    for (const [key, value] of Object.entries(user[section])) {
-      if (key.startsWith('$')) continue
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        config[section][key] = { ...config[section][key], ...value }
-      } else {
-        config[section][key] = value
+    for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject']) {
+      if (!user[section] || typeof user[section] !== 'object') continue
+      for (const [key, value] of Object.entries(user[section])) {
+        if (key.startsWith('$')) continue
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          config[section][key] = { ...config[section][key], ...value }
+        } else {
+          config[section][key] = value
+        }
       }
     }
+    loaded = true
   }
+
+  // Environment overrides, applied after the file so they win. Useful for
+  // pointing the MCP server at a different archive without editing config, and
+  // for tests that must not touch the user's real data.
+  if (process.env.SESSIONBUS_ARCHIVE_DIR) config.archive.dir = process.env.SESSIONBUS_ARCHIVE_DIR
+  if (process.env.SESSIONBUS_WIKI_DIR) config.wiki.dir = process.env.SESSIONBUS_WIKI_DIR
 
   config.summarizer.providers = (config.summarizer.providers || []).filter(
     (provider) => provider && provider.baseUrl && provider.model,
   )
-  return { config, file, loaded: true }
+  return { config, file, loaded }
 }
 
 /** True when at least one summarizer provider has a usable key. */

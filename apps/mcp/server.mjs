@@ -22,6 +22,8 @@ const imp = (rel) => import(pathToFileURL(path.join(ROOT, rel)).href)
 const { loadConfig } = await imp('src/config.js')
 const { Store } = await imp('src/store.js')
 const { readWiki, wikiRoot } = await imp('src/wiki.js')
+const { searchArchive, readArchivedTurns } = await imp('src/search.js')
+const { archiveRoot, blobPath } = await imp('src/archive.js')
 const { STATE_LABELS } = await imp('src/status.js')
 
 const { config } = loadConfig(ROOT)
@@ -234,4 +236,176 @@ const TOOLS = [
       return `recorded under ${heading}${n ? ` (redacted ${n} credential(s))` : ''}`
     },
   },
+  {
+    name: 'relay_search',
+    description:
+      'Search the full archived transcripts of past sessions for specific words, returning short fragments rather than whole conversations. ' +
+      'Use this when you need to know why something was decided, or what was already tried, without reading an entire session. ' +
+      'All query terms must appear in the same turn. Matching is keyword-based, so synonyms are missed: search the words that were actually used.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Words to find. Every term must appear in the same turn.' },
+        harness: { type: 'string', description: 'Restrict to one harness, e.g. "pi", "claude", "cindy".' },
+        project: { type: 'string', description: 'Restrict to sessions mentioning this path or name.' },
+        limit: { type: 'number', description: `Maximum fragments to return (default ${8}, max ${50}).` },
+      },
+      required: ['query'],
+    },
+    async run(args) {
+      const result = searchArchive(config, {
+        query: args.query,
+        harness: args.harness,
+        project: args.project,
+        limit: args.limit,
+      })
+      if (result.error) return `search needs a non-empty query.`
+      if (result.matches.length === 0) {
+        return (
+          `No turn contains all of: ${result.terms.join(', ')}\n` +
+          `(scanned ${result.scanned} turns). ` +
+          'Keyword search is literal - try fewer terms, or the exact words used at the time.'
+        )
+      }
+      const lines = result.matches.map((m) => {
+        const where = `${m.harness}/${m.session} turn ${m.turn}`
+        const extra = m.attachments.length ? `\n    attachments: ${m.attachments.join(', ')}` : ''
+        return `- ${where} (${m.role})\n    ${m.snippet}${extra}`
+      })
+      const more = result.truncated ? `\n\n(More matches exist. Narrow the query or raise limit.)` : ''
+      return (
+        `${result.matches.length} match(es) for ${result.terms.join(' + ')} in ${result.scanned} turns:\n\n` +
+        lines.join('\n\n') +
+        `\n\nRead one in full with relay_archive(session=..., harness=..., around=<turn>).` +
+        more
+      )
+    },
+  },
+  {
+    name: 'relay_archive',
+    description:
+      'Read the original, uncompressed transcript of an archived session, optionally a window around one turn. ' +
+      'Use this after relay_search found a relevant turn, or when a handoff packet references a session id. ' +
+      'Prefer a window over reading everything: a long session can be hundreds of turns. ' +
+      'Attachment payloads are not inlined; their blob paths are given instead.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        harness: { type: 'string', description: 'Harness the session belongs to, e.g. "pi", "claude".' },
+        session: { type: 'string', description: 'Session id, as shown by relay_search or a handoff packet.' },
+        around: { type: 'number', description: 'Turn index to centre the window on. Omit to read from the start.' },
+        before: { type: 'number', description: 'Turns to include before `around` (default 2).' },
+        after: { type: 'number', description: 'Turns to include after `around` (default 2).' },
+        limit: { type: 'number', description: 'When `around` is omitted, how many turns to read from the start.' },
+      },
+      required: ['harness', 'session'],
+    },
+    async run(args) {
+      const result = readArchivedTurns(config, {
+        harness: args.harness,
+        session: args.session,
+        around: Number.isInteger(args.around) ? args.around : undefined,
+        before: Number.isInteger(args.before) ? args.before : 2,
+        after: Number.isInteger(args.after) ? args.after : 2,
+        limit: Number.isInteger(args.limit) ? args.limit : undefined,
+      })
+      if (!result) {
+        return (
+          `no archive for ${args.harness}/${args.session}.\n` +
+          `Archives are written on handoff and live under ${archiveRoot(config)}.\n` +
+          'Check the id with relay_search, or list what exists with relay_archive_list.'
+        )
+      }
+
+      const body = result.turns.map((turn) => {
+        if (turn.unparsable) return `[unparsable line] ${turn.unparsable}`
+        const at = turn.at ? ` @ ${new Date(turn.at).toISOString()}` : ''
+        const parts = (turn.parts || []).map((p) => renderArchivedPart(p)).filter(Boolean)
+        return `### ${turn.role ?? '?'} #${turn.index ?? '?'}${at}\n${parts.join('\n')}`
+      })
+
+      const window = result.start === 0 && result.end === result.total
+        ? `all ${result.total} turns`
+        : `turns ${result.start}-${result.end - 1} of ${result.total}`
+      return `${args.harness}/${args.session} (${window})\n\n${body.join('\n\n')}`
+    },
+  },
+  {
+    name: 'relay_archive_list',
+    description:
+      'List which sessions have been archived, with turn counts and attachment names. ' +
+      'Use this to discover ids before calling relay_search or relay_archive, since archives only exist for sessions that were handed off.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        harness: { type: 'string', description: 'Restrict to one harness. Omit for all.' },
+      },
+      required: [],
+    },
+    async run(args) {
+      const root = archiveRoot(config)
+      if (!fs.existsSync(root)) return `no archive yet (${root}). Archives are written when a session is handed off.`
+      const entries = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory())
+      const rows = []
+      for (const entry of entries) {
+        if (entry.name === 'blobs') continue
+        if (args.harness && entry.name !== args.harness) continue
+        for (const file of fs.readdirSync(path.join(root, entry.name)).filter((f) => f.endsWith('.jsonl')).sort()) {
+          const full = path.join(root, entry.name, file)
+          let turns = 0
+          let attachments = []
+          let bytes = 0
+          try {
+            bytes = fs.statSync(full).size
+            const lines = fs.readFileSync(full, 'utf8').split('\n').filter((l) => l.trim())
+            turns = lines.length
+            for (const line of lines) {
+              try {
+                const turn = JSON.parse(line)
+                for (const p of turn.parts || []) if (p.kind === 'attachment' && p.name) attachments.push(p.name)
+              } catch {
+                /* a bad line must not hide the session */
+              }
+            }
+          } catch {
+            continue
+          }
+          rows.push({ harness: entry.name, session: path.basename(file, '.jsonl'), turns, bytes, attachments })
+        }
+      }
+      if (rows.length === 0) return `no archived sessions${args.harness ? ` for harness "${args.harness}"` : ''}.`
+      return rows
+        .map((r) => {
+          const att = r.attachments.length ? `\n    attachments: ${r.attachments.join(', ')}` : ''
+          return `- ${r.harness}/${r.session} - ${r.turns} turns, ${(r.bytes / 1024).toFixed(1)} KB${att}`
+        })
+        .join('\n')
+    },
+  },
 ]
+
+/**
+ * Render one archived part for the agent.
+ *
+ * Attachment blobs are referenced by path, never inlined: a single screenshot
+ * is ~170 KB, and pasting it into a tool result would waste the very context
+ * budget the agent is trying to protect.
+ */
+function renderArchivedPart(part) {
+  if (!part || typeof part !== 'object') return ''
+  if (part.kind === 'attachment') {
+    const bits = [part.name || '(unnamed)']
+    if (part.mime) bits.push(part.mime)
+    if (part.size) bits.push(`${part.size} bytes`)
+    const where = part.blob
+      ? `blob: ${blobPath(config, part.blob) ?? part.blob}`
+      : part.path
+        ? `path: ${part.path} (not copied - may have changed or been deleted)`
+        : 'no payload recorded'
+    return `[attachment] ${bits.join(', ')} - ${where}`
+  }
+  if (part.kind === 'tool_call') return `[tool ${part.tool ?? '?'}] ${JSON.stringify(part.input ?? {}).slice(0, 2000)}`
+  if (part.kind === 'tool_result') return `[result${part.error ? ' error' : ''}] ${String(part.text ?? '').slice(0, 4000)}`
+  if (part.kind === 'reasoning') return `[thinking] ${String(part.text ?? '').slice(0, 4000)}`
+  return String(part.text ?? '')
+}

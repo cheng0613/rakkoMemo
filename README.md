@@ -86,7 +86,7 @@ node bin/sessionbus.js doctor            # 哪些 Harness 可读
 node bin/sessionbus.js scan              # 列出本机所有会话 + 正在运行的客户端
 node bin/sessionbus.js clients           # 只看客户端：端口、版本、HTTP 状态
 node bin/sessionbus.js serve             # 面板 + JSON API（默认 4317）
-node --test test/                        # 167 个测试
+node --test test/                        # 209 个测试
 
 # 桌面壳（托盘常驻 + 全局热键）
 npm run desktop
@@ -298,9 +298,26 @@ Cindy 能读文件，所以**它可以读 wiki**——只是不会自己知道 w
 全量归档 + 精简投递 + 按需查询（`relay_search` / `relay_archive`）的设计决策、
 实现顺序与已知缺陷见 [docs/ARCHIVE-QUERY-PLAN.md](docs/ARCHIVE-QUERY-PLAN.md)。
 
-**进度**：第 1 步（全量归档）已完成；第 2–4 步（交接包瘦身、MCP 查询工具、
-`relay_wiki` section 参数）未实现。已知两个缺陷记录在该文档里：
+**进度**：第 1 步（全量归档）、第 3 步（MCP 查询工具）已完成；第 2 步（交接包瘦身）、
+第 4 步（`relay_wiki` section 参数）未实现。已知两个缺陷记录在该文档里：
 跨会话不累积（同项目多会话只转最后一个）、无关内容会被备份。
+
+## 按需查询
+
+MCP 提供三个归档工具，让接手 Agent **查**而不是一口气读全量：
+
+| 工具 | 作用 |
+| --- | --- |
+| `relay_archive_list` | 有哪些会话被归档、turn 数、附件名 |
+| `relay_search` | 关键词检索，返回**片段** + turn 定位 |
+| `relay_archive` | 读某会话的原始转录，可指定 turn 窗口 |
+
+检索是**关键词 + 片段定位**，刻意不用 embedding：无新依赖、无 provider 成本、
+离线可用——而额度耗尽正是这个功能要服务的场景。已知局限是同义词
+（搜 `Electron` 找不到写「桌面壳」的 turn），后续向量检索可作为同接口下的可选增强。
+
+`relay_archive_list` 不是附属品：归档只在 handoff 时写入，没有它 Agent 无从得知
+哪些 session id 存在。
 
 ## 归档
 

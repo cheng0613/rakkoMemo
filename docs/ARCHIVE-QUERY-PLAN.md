@@ -110,21 +110,32 @@ archive: {
 
 ### 3. MCP 查询工具
 
-**状态**：未实现 · 依赖第 1（已完成）、2 条
+**状态**：✅ 已实现（`src/search.js` + `apps/mcp/server.mjs`，29 个测试）
 
 当前 MCP 只有 3 个工具（`relay_status` / `relay_wiki` / `relay_note`），
 `readWiki()` 只读 `INDEX.md` 和 `projects/*.md`，**够不到归档，也没有检索**。
 
-新增：
+新增（已实现）：
 
 ```
-relay_search  { project?, query, kind?, limit? }
-              跨归档 + wiki 的全文检索，返回命中片段 + 来源定位
-              实现：关键词匹配 + 片段定位（见下）
-
-relay_archive { session, around?, turn?, limit? }
-              读某个归档会话的原始转录，可指定位置 / 范围
+relay_search       { query, harness?, project?, limit? }
+                   关键词检索，返回片段 + 来源定位（turn 号）
+relay_archive      { harness, session, around?, before?, after?, limit? }
+                   读原始转录，可指定 turn 窗口
+relay_archive_list { harness? }
+                   列出已归档会话、turn 数和附件名
 ```
+
+`relay_archive_list` 是必需的：归档只在 handoff 时写入，没有它 Agent 无从得知
+哪些 session id 存在。
+
+实现细节：
+
+- **AND 而非 OR**：所有 term 必须在同一 turn 出现。OR 会让「为什么选 Electron」
+  被每个含「为什么」的 turn 淹没。
+- **片段而非整轮**：返回命中处约 160 字符窗口，不是整个 turn。
+- **附件名可搜**，但 payload 永不出现在片段里。
+- **坏行不中断扫描**：单行 JSON 损坏不影响其余结果。
 
 并给 `relay_wiki` 加 `section` 参数（`decisions` / `pending` / `state`），
 避免整页灌给 Agent。
@@ -140,7 +151,7 @@ relay_archive { session, around?, turn?, limit? }
 
 ### 4. `relay_wiki` 加 section 参数
 
-**状态**：未实现 · 可与第 3 条一起做
+**状态**：未实现
 
 让 Agent 只取需要的部分，而不是整页。
 
