@@ -1,0 +1,28 @@
+{
+  "id": "claude",
+  "name": "Claude Code",
+  "notes": "One JSONL per session under ~/.claude/projects/<encoded-cwd>/. The file mixes conversation turns with bookkeeping lines (queue-operation, attachment, file-history-snapshot, api-request, cost-state); only `user` and `assistant` lines are conversation.",
+  "storage": {
+    "type": "jsonl",
+    "path": "{home}/.claude/projects/*/*.jsonl"
+  },
+  "sessions": {
+    "scan": {
+      "include": ["user", "assistant"],
+      "idPath": "sessionId",
+      "titlePath": "session.title",
+      "cwdPath": "cwd",
+      "modelPath": "message.model",
+      "createdAtPath": "timestamp",
+      "updatedAtPath": "timestamp",
+      "usagePath": "message.usage",
+      "costType": "cost-state"
+    }
+  },
+  "messages": {
+    "include": ["user", "assistant"],
+    "rolePath": "message.role",
+    "contentPath": "message.content",
+    "atPath": "timestamp"
+  }
+}

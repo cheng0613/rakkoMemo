@@ -1,0 +1,39 @@
+{
+  "id": "opencode",
+  "name": "OpenCode",
+  "notes": "Sessions, messages and parts live in one SQLite file. A message's content is split across its parts, so the transcript is read part by part.",
+  "storage": {
+    "type": "sqlite",
+    "path": ["{xdgData}/opencode/opencode.db", "{appDataLocal}/opencode/opencode.db"],
+    "maxFiles": 1
+  },
+  "sessions": {
+    "sql": "SELECT id, title, directory, model, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_created, time_updated, time_compacting, parent_id FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 200",
+    "map": {
+      "id": "id",
+      "title": "title",
+      "cwd": "directory",
+      "model": "model",
+      "engine": "agent",
+      "contextUsed": "tokens_input",
+      "tokensTotal": "tokens_input",
+      "cost": "cost",
+      "parentId": "parent_id",
+      "updatedAt": "time_updated",
+      "createdAt": "time_created"
+    }
+  },
+  "messages": {
+    "sql": "SELECT m.id AS message_id, json_extract(m.data,'$.role') AS role, json_extract(m.data,'$.error') AS error, m.data AS message_data, p.data AS part_data, p.time_created AS part_time FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = :id ORDER BY m.time_created ASC, p.time_created ASC",
+    "params": { "id": "id" },
+    "rolePath": "role",
+    "contentPath": "part_data",
+    "atPath": "part_time",
+    "errorPath": "error",
+    "envelope": "opencode",
+    "groupBy": "message_id"
+  },
+  "signals": {
+    "compactingAt": "time_compacting"
+  }
+}

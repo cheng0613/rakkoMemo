@@ -1,0 +1,50 @@
+{
+  "$comment": "Copy to relay.config.json and fill in your key. relay.config.json is gitignored.",
+
+  "summarizer": {
+    "$comment": "Used to compress a session into a handoff packet. Keep this on a provider that is independent of the harness you are handing off FROM, so a handoff still works when that harness has no credit left.",
+    "providers": [
+      {
+        "name": "local-proxy",
+        "baseUrl": "http://127.0.0.1:20128/v1",
+        "apiKey": "PASTE_YOUR_KEY_HERE",
+        "model": "cbcn/deepseek-v4.1-flash",
+        "timeoutMs": 90000
+      }
+    ],
+    "maxTranscriptChars": 60000,
+    "temperature": 0.2
+  },
+
+  "packet": {
+    "$comment": "Where handoff packets are written. Relative paths resolve against the session's cwd.",
+    "dir": ".relay/handoffs",
+    "recentTurns": 6
+  },
+
+  "inject": {
+    "opencode": {
+      "$comment": "Tier A. Uses the opencode-ai CLI installed in this project to run a headless server, then its HTTP API.",
+      "enabled": true,
+      "bin": "node_modules/opencode-ai/bin/opencode.exe",
+      "port": 4599,
+      "startTimeoutMs": 30000,
+      "noReply": true
+    },
+    "claude": {
+      "$comment": "Tier B. Headless CLI. Set to the absolute path of your claude executable.",
+      "enabled": false,
+      "bin": "claude"
+    },
+    "codex": {
+      "$comment": "Tier B. Headless CLI. Set to the absolute path of your codex executable.",
+      "enabled": false,
+      "bin": "codex"
+    },
+    "file": {
+      "$comment": "Tier C. Always available fallback: write the packet into the project and copy it to the clipboard. Never touches AGENTS.md or any other project file.",
+      "enabled": true,
+      "clipboard": true
+    }
+  }
+}

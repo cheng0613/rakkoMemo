@@ -1,0 +1,33 @@
+{
+  "id": "codebuddy",
+  "name": "CodeBuddy",
+  "notes": "Tencent CodeBuddy (VSCode fork). Sessions live in a per-message file tree, not a database or a JSONL stream: AppData/Local/CodeBuddyExtension/Data/<profile>/CodeBuddyIDE/<base64(workspacePath)>/history/<workspaceHash>/, with index.json listing conversations and one directory per conversation holding messages/<uuid>.json. Each message file wraps an OpenAI-style payload in a JSON *string* under `message` (role + content[] blocks: text, reasoning, tool-call, tool-result), with metadata in an `extra` string. The workspace path is not stored in the index; it is the base64-encoded name of an ancestor directory. Read-only: CodeBuddy also keeps a state.vscdb, but that holds configuration and credentials caches, not conversations.",
+  "storage": {
+    "type": "jsondir",
+    "path": "{localAppData}/CodeBuddyExtension/Data/*/CodeBuddyIDE/*/history/*"
+  },
+  "sessions": {
+    "indexFile": "index.json",
+    "listPath": "conversations",
+    "idPath": "id",
+    "messagesDir": "messages",
+    "cwdFromAncestor": 2,
+    "cwdFromText": "Workspace Folder: ([^\\\\\"\\n]+)",
+    "map": {
+      "title": "name",
+      "model": "selectedModelId",
+      "createdAt": "createdAt",
+      "updatedAt": "lastMessageAt"
+    }
+  },
+  "messages": {
+    "envelope": "openai",
+    "rolePath": "role",
+    "contentPath": "message",
+    "atPath": "createdAt",
+    "errorPath": "extra.isError",
+    "roleMap": {
+      "tool": "tool"
+    }
+  }
+}

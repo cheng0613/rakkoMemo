@@ -1,0 +1,49 @@
+{
+  "id": "cindy",
+  "name": "Cindy",
+  "notes": "Cindy hosts several agent engines in one app; agent_kind distinguishes them (cc = Claude Code, pi = pi harness, codex = Codex). It is the richest source on this machine: it records context occupancy and whether a turn is running.",
+  "storage": {
+    "type": "sqlite",
+    "path": "{appData}/Cindy/cindy-*.db",
+    "maxFiles": 1
+  },
+  "sessions": {
+    "sql": "SELECT id, title, working_dir, model, agent_kind, status, context_tokens, context_window, total_token_usage, total_cost_usd, summary, sdk_session_id, parent_session_id, active_turn_pid, active_turn_started_at, last_turn_ended_at, created_at, updated_at, last_activity_at FROM sessions WHERE hidden_at IS NULL ORDER BY COALESCE(last_activity_at, updated_at) DESC LIMIT 200",
+    "map": {
+      "id": "id",
+      "title": "title",
+      "cwd": "working_dir",
+      "model": "model",
+      "engine": "agent_kind",
+      "contextUsed": "context_tokens",
+      "contextLimit": "context_window",
+      "tokensTotal": "total_token_usage",
+      "cost": "total_cost_usd",
+      "summary": "summary",
+      "externalId": "sdk_session_id",
+      "parentId": "parent_session_id",
+      "updatedAt": "last_activity_at",
+      "createdAt": "created_at"
+    }
+  },
+  "messages": {
+    "sql": "SELECT role, content, created_at, agent_kind FROM messages WHERE session_id = :id ORDER BY created_at ASC",
+    "params": { "id": "id" },
+    "rolePath": "role",
+    "contentPath": "content",
+    "atPath": "created_at",
+    "envelope": "cindy",
+    "roleMap": {
+      "thinking": "assistant",
+      "tool_use": "assistant",
+      "tool_result": "tool",
+      "ask_user": "meta",
+      "agent_switch": "meta"
+    }
+  },
+  "signals": {
+    "running": "active_turn_pid",
+    "lastTurnEndedAt": "last_turn_ended_at",
+    "externalLog": "sdk_session_id"
+  }
+}

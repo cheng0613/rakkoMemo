@@ -1,0 +1,234 @@
+// Read-only mirror of every harness on this machine.
+//
+// The store owns a cache of normalized sessions keyed by manifest id, refreshed
+// on an interval. Refreshes are cheap for SQLite (one indexed query) and for
+// JSONL (a full read per file), but transcripts are only parsed on demand.
+
+import {
+  loadManifests,
+  probeManifest,
+  readSessions,
+  readTurnTail,
+  readTurns,
+} from './manifest.js'
+import { classify } from './status.js'
+import { DEFAULT_CONFIG } from './config.js'
+import { discoverClients, correlate } from './clients.js'
+
+export class Store {
+  /**
+   * @param {object} [options]
+   * @param {string} [options.manifestDir]
+   * @param {number} [options.intervalMs]
+   * @param {number} [options.sessionLimit]
+   */
+  constructor(options = {}) {
+    this.manifestDir = options.manifestDir
+    this.config = options.config ?? DEFAULT_CONFIG
+    this.intervalMs = options.intervalMs ?? 5000
+    this.sessionLimit = options.sessionLimit ?? 200
+    this.manifests = []
+    this.probes = new Map()
+    this.sessions = []
+    this.byKey = new Map()
+    this.lastScanAt = null
+    this.lastError = null
+    this.timer = null
+    this.listeners = new Set()
+    this.clients = []
+    this.clientError = null
+    this.clientScanAt = null
+    this.clientScanInFlight = null
+  }
+
+  /** Load manifests and run a first scan. */
+  init() {
+    this.manifests = loadManifests(this.manifestDir)
+    for (const manifest of this.manifests) {
+      this.probes.set(manifest.id, probeManifest(manifest))
+    }
+    this.refresh()
+    return this
+  }
+
+  on(listener) {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  start() {
+    if (this.timer) return
+    this.timer = setInterval(() => this.refresh(), this.intervalMs)
+    this.timer.unref?.()
+  }
+
+  stop() {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+  }
+
+  /** Re-read every manifest's session list. */
+  refresh() {
+    const sessions = []
+    const byKey = new Map()
+    const probes = new Map()
+
+    for (const manifest of this.manifests) {
+      let list
+      try {
+        list = readSessions(manifest, { limit: this.sessionLimit })
+        probes.set(manifest.id, { id: manifest.id, name: manifest.name, ok: true, error: null, sessions: list.length })
+      } catch (err) {
+        probes.set(manifest.id, {
+          id: manifest.id,
+          name: manifest.name,
+          ok: false,
+          error: err.message,
+          sessions: 0,
+        })
+        continue
+      }
+      for (const session of list) {
+        const key = `${manifest.id}:${session.id}`
+        session.key = key
+        session.harnessName = manifest.name || manifest.id
+        sessions.push(session)
+        byKey.set(key, { manifest, session })
+      }
+    }
+
+    sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    this.sessions = sessions
+    this.byKey = byKey
+    this.probes = probes
+    this.lastScanAt = Date.now()
+    for (const listener of this.listeners) listener(this.sessions)
+
+    // Client discovery is a separate, slower scan: it shells out to the OS and
+    // makes HTTP probes, so it must not run on every 5s poll. It is refreshed
+    // on demand and on a slow timer instead.
+    this.refreshClients()
+    return sessions
+  }
+
+  /** Discover running agent clients. Cheap to call, but it does touch the OS. */
+  refreshClients() {
+    if (this.clientScanInFlight) return this.clientScanInFlight
+    this.clientScanInFlight = discoverClients()
+      .then((result) => {
+        this.clients = correlate(result.clients, this.harnessStatus())
+        this.clientError = result.error
+        this.clientScanAt = Date.now()
+        return this.clients
+      })
+      .catch((err) => {
+        this.clientError = err.message
+        return []
+      })
+      .finally(() => {
+        this.clientScanInFlight = null
+      })
+    return this.clientScanInFlight
+  }
+
+  /** Discovered clients, refreshed if the last scan is stale. */
+  async clientsFresh({ maxAgeMs = 30000 } = {}) {
+    if (!this.clientScanAt || Date.now() - this.clientScanAt > maxAgeMs) {
+      await this.refreshClients()
+    }
+    return this.clients || []
+  }
+
+  /** Session records with a status, for the dashboard. */
+  list({ turns = false } = {}) {
+    return this.sessions.map((session) => {
+      const entry = this.byKey.get(session.key)
+      const transcript = turns ? this.turnsFor(session.key) : []
+      const signals = this.signalsFor(entry)
+      return {
+        ...publicSession(session),
+        status: classify(session, transcript, signals),
+      }
+    })
+  }
+
+  /**
+   * Session records with a tail-only status. The status machine needs the last
+   * few turns to spot aborts and quota errors, so this reads just the tail of
+   * each transcript instead of the whole thing. That is cheap enough to run on
+   * every poll for a few dozen sessions.
+   */
+  listWithTail({ tailTurns = 3 } = {}) {
+    return this.sessions.map((session) => {
+      const entry = this.byKey.get(session.key)
+      const turns = entry ? readTurnTail(entry.manifest, session, tailTurns) : []
+      return {
+        ...publicSession(session),
+        status: classify(session, turns, this.signalsFor(entry)),
+      }
+    })
+  }
+
+  signalsFor(entry) {
+    if (!entry) return {}
+    const spec = entry.manifest.signals
+    if (!spec) return {}
+    const raw = entry.session.raw || {}
+    const signals = {}
+    for (const [name, column] of Object.entries(spec)) {
+      if (typeof column !== 'string') continue
+      const value = raw[column]
+      if (value === undefined || value === null) continue
+      signals[name] = name === 'running' ? Boolean(value) : value
+    }
+    return signals
+  }
+
+  /** Full transcript for one session, cached until the next refresh. */
+  turnsFor(key, { maxTurns = 400 } = {}) {
+    const entry = this.byKey.get(key)
+    if (!entry) return null
+    const cacheKey = `${key}@${entry.session.updatedAt ?? 0}`
+    if (this._turnCache?.key === cacheKey) return this._turnCache.turns
+    const turns = readTurns(entry.manifest, entry.session, { maxTurns })
+    this._turnCache = { key: cacheKey, turns }
+    return turns
+  }
+
+  detail(key) {
+    const entry = this.byKey.get(key)
+    if (!entry) return null
+    const turns = this.turnsFor(key) || []
+    return {
+      ...publicSession(entry.session),
+      status: classify(entry.session, turns, this.signalsFor(entry)),
+      turns: turns.map((turn) => ({
+        role: turn.role,
+        at: turn.at,
+        parts: turn.parts,
+      })),
+    }
+  }
+
+  harnessStatus() {
+    return this.manifests.map((manifest) => {
+      const probe = this.probes.get(manifest.id) || {}
+      return {
+        id: manifest.id,
+        name: manifest.name || manifest.id,
+        storage: manifest.storage.type,
+        paths: [].concat(manifest.storage.path),
+        notes: manifest.notes,
+        ok: Boolean(probe.ok),
+        error: probe.error || null,
+        sessions: probe.sessions ?? 0,
+      }
+    })
+  }
+}
+
+/** Strip raw driver rows before sending a session over the wire. */
+function publicSession(session) {
+  const { raw, ...rest } = session
+  return rest
+}

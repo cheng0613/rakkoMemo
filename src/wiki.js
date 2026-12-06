@@ -1,0 +1,514 @@
+// Wiki: a cross-session, cross-harness index that agents can read by path.
+//
+// The problem this solves: most harnesses have no programmatic way to create a
+// session, so a handoff cannot be injected. But every coding agent reads the
+// filesystem. A wiki is therefore the one delivery channel that works for all
+// of them - the packet no longer has to be pushed, it can be pulled.
+//
+// Shape, and why:
+//
+//   INDEX.md              one line per project. This is the only file an agent
+//                         needs up front; it must stay small enough to read in
+//                         full, so it carries no transcript text.
+//   projects/<slug>.md    per-project page: goal, decisions, state, next steps.
+//   sessions/<key>.md     archived handoff packets. Never indexed, never read
+//                         automatically; they exist so a claim can be traced
+//                         back to what was actually said.
+//
+// Everything written here is redacted first (see redact.js). A wiki is read by
+// every agent and outlives every session, so an unredacted credential in it
+// becomes a plaintext file on disk.
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
+
+/** Where the wiki lives. Never inside a project by default. */
+export function wikiRoot(config) {
+  const dir = config.wiki?.dir
+  if (dir) return path.resolve(dir)
+  return path.join(os.homedir(), '.sessionbus', 'wiki')
+}
+
+/**
+ * A filesystem-safe, stable slug for a project directory.
+ *
+ * The slug has to be stable across runs or pages accumulate duplicates, and it
+ * has to survive Windows, so the path is normalized before hashing.
+ */
+export function projectSlug(cwd) {
+  if (!cwd) return 'unknown'
+  const normalized = path.resolve(cwd).replace(/\\/g, '/').replace(/\/+$/, '')
+  const base = path.basename(normalized) || 'root'
+  const safe = base.replace(/[^\w.-]/g, '_').slice(0, 40)
+  // Short hash of the full path keeps two projects with the same basename
+  // apart without putting the whole path in the filename.
+  let hash = 2166136261
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return `${safe}-${(hash >>> 0).toString(36)}`
+}
+
+/**
+ * Render a project page from a session's turns.
+ *
+ * Deliberately not a transcript dump: a page that grows without bound stops
+ * being readable, and the agent that needs raw history can read the archived
+ * session file. What goes in is what the next agent needs to continue work.
+ */
+export function renderProjectPage({ session, turns, summary, packet }) {
+  const body = []
+  const slug = projectSlug(session.cwd)
+
+  body.push('---')
+  body.push(`project: ${session.cwd || 'unknown'}`)
+  body.push(`slug: ${slug}`)
+  body.push(`updated: ${new Date().toISOString()}`)
+  body.push(`source_harness: ${session.harness}`)
+  body.push(`source_session: ${session.id}`)
+  if (session.title) body.push(`title: ${JSON.stringify(session.title)}`)
+  body.push('---', '')
+
+  body.push(`# ${session.title || path.basename(session.cwd || 'unknown')}`, '')
+
+  // A wiki page outlives the session that wrote it. Without this marker, a
+  // stale page is indistinguishable from a current one and every new agent is
+  // misled by it.
+  body.push('> 本页由 sessionbus 从会话自动生成。内容可能已过期，动手前请核对代码现状。', '')
+
+  if (session.cwd && !fs.existsSync(session.cwd)) {
+    body.push('## ⚠ 工作目录已不存在', '')
+    body.push(`\`${session.cwd}\` 当前不存在，页内描述的代码改动可能已丢失。`, '')
+  }
+
+  if (summary) {
+    body.push('## 摘要', '', summary.trim(), '')
+  } else {
+    body.push('## 目标', '', firstUserGoal(turns) || '（未识别）', '')
+  }
+  const decisions = extractDecisions(turns)
+  if (decisions.length) {
+    body.push('## 已定决策', '')
+    for (const d of decisions) body.push(`- ${d}`)
+    body.push('')
+  }
+
+  const failures = recentFailures(turns)
+  if (failures.length) {
+    body.push('## 已知问题', '')
+    for (const f of failures) body.push(`- ${f}`)
+    body.push('')
+  }
+
+  const pending = extractPending(turns)
+  if (pending.length) {
+    body.push('## 未完成', '')
+    for (const p of pending) body.push(`- ${p}`)
+    body.push('')
+  }
+
+  body.push('## 最近对话', '')
+  for (const line of recentDialogue(turns, 6)) body.push(`- **${line.role}**: ${line.text}`)
+  body.push('')
+
+  if (packet?.file) {
+    body.push('## 存档', '', `完整交接包: \`${packet.file}\``, '')
+  }
+
+  return body.join('\n')
+}
+
+function firstUserGoal(turns) {
+  for (const turn of turns) {
+    if (turn.role !== 'user') continue
+    const text = turn.parts.filter((p) => p.kind === 'user').map((p) => p.text).join(' ').trim()
+    // A pasted-in mangled packet is not a goal. Recording it as one would put
+    // mojibake at the top of the page, where it is most visible.
+    if (!text || isMojibake(text)) continue
+    return truncate(text, 400)
+  }
+  return null
+}
+
+/**
+ * Pull out statements that look like decisions.
+ *
+ * Real agent output records its choices as structure, not as sentences: a
+ * "## 技术选型" section, or a bold label followed by its value. Those are
+ * reliable signals. Sentence patterns like "I will use X" are not - they match
+ * scratchpad narration constantly.
+ *
+ * A page full of false "decisions" is worse than a page with none, because the
+ * next agent stops trusting the whole page. So this reads structure first and
+ * accepts almost nothing else.
+ */
+function extractDecisions(turns, limit = 10) {
+  // Newest first, so that when a plan is revised the surviving choice is the
+  // last one stated. Walking backwards and stopping at the first hit keeps a
+  // superseded "NativeWind v5" out of a page whose plan was rewritten to v4.
+  const out = []
+  const seen = new Set()
+  for (let i = turns.length - 1; i >= 0 && out.length < limit; i--) {
+    // Reasoning is a scratchpad: it says "let me try X" far more often than it
+    // records a choice that survived.
+    for (const part of turns[i].parts) {
+      if (part.kind !== 'assistant') continue
+      const text = part.text || ''
+      const candidates = [...fromPlanSections(text), ...fromBoldLabels(text)]
+      for (const item of candidates) {
+        if (!item || seen.has(item)) continue
+        const key = decisionKey(item)
+        // A revised decision contradicts an earlier one on the same subject.
+        // The newer statement wins outright, rather than both being listed.
+        const clash = out.findIndex((existing) => decisionKey(existing) === key)
+        if (clash !== -1) continue
+        seen.add(item)
+        out.push(item)
+        if (out.length >= limit) return out
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Group decisions by what they are about, so a revision replaces its earlier
+ * version instead of sitting next to it.
+ *
+ * "NativeWind v4" and "NativeWind v5" share the subject "nativewind", so the
+ * second one to appear is recognised as a revision of the first.
+ */
+function decisionKey(text) {
+  const lowered = text.toLowerCase()
+  // The subject is the labelled field when there is one. Two bullets under
+  // "技术选型" that name different fields ("UI 库" and "打包") are different
+  // decisions even when both mention the same technology, so the label has to
+  // be considered before the technology name.
+  const label = text.match(/^([^:：]{2,30})[:：]/)
+  const field = label ? label[1].trim().toLowerCase() : null
+
+  const named = lowered.match(
+    /\b(expo(?:-router|-sdk)?|nativewind|tailwind|electron-builder|electron|react-native|react|next\.?js|vite|webpack|rollup|esbuild|typescript|sqlite|zustand|redux|redux-toolkit|tamagui|gluestack|paper|unistyles)\b/,
+  )
+  const tech = named ? named[1].replace(/[.-]/g, '') : null
+
+  if (field && tech) return `${field}|${tech}`
+  if (field) return `field:${field}`
+  if (tech) return `tech:${tech}`
+  return text.toLowerCase().slice(0, 24)
+}
+
+/** Headings whose sections are choices by construction. */
+const DECISION_HEADINGS = /技术选型|选型|方案|决定|决策|architecture|tech stack|choices|decisions|approach|design/i
+
+/**
+ * Bullets under a decision-ish heading, e.g.
+ *   ## 技术选型
+ *   - **UI 库**: NativeWind v4
+ */
+function fromPlanSections(text) {
+  const out = []
+  const lines = text.split('\n')
+  let inSection = false
+  for (const line of lines) {
+    const heading = line.match(/^#{1,6}\s+(.+)$/)
+    if (heading) {
+      inSection = DECISION_HEADINGS.test(heading[1])
+      continue
+    }
+    if (!inSection) continue
+    const bullet = line.match(/^\s*[-*]\s+(.+)$/)
+    if (!bullet) continue
+    const item = cleanFragment(bullet[1].replace(/\*\*/g, ''))
+    if (item) out.push(item)
+  }
+  return out
+}
+
+/**
+ * Bold label followed by a value: "- **UI 库**: NativeWind v4".
+ *
+ * Only accepts a label that names a choice. A bold label alone is not enough,
+ * because agents bold whatever they feel like.
+ */
+function fromBoldLabels(text) {
+  const out = []
+  const re = /^\s*[-*]?\s*\*\*([^*]{2,30})\*\*\s*[:：]\s*(.{4,})$/gm
+  for (const m of text.matchAll(re)) {
+    const label = m[1].trim()
+    if (!/(?:库|框架|版本|工具|方案|语言|打包|构建|平台|目标|渲染|路由|状态|样式|UI|lib|library|framework|version|tool|bundler|platform|target|router|styling|state)/i.test(label)) continue
+    const item = cleanFragment(`${label}: ${m[2].replace(/\*\*/g, '')}`)
+    if (item) out.push(item)
+  }
+  return out
+}
+
+/**
+ * Reject text that is a fragment of a larger sentence rather than a statement.
+ *
+ * The failure mode this guards against is visible in a real session: matching
+ * "the full paths. Let me run create-expo-app" or "s first" as a decision.
+ */
+function cleanFragment(raw) {
+  let text = String(raw ?? '').trim()
+  text = text.replace(/^[-*>\s]+/, '').replace(/[。.;,，、]+\s*$/, '').trim()
+  if (text.length < 8) return null
+
+  // "打包: electron-builder" is a complete decision with one value token, so
+  // the length gate counts tokens in the value alone. A bare sentence still
+  // needs three, which is what keeps "s first" out.
+  const labelled = text.match(/^([^:：]{2,30})[:：]\s*(.+)$/)
+  const subject = labelled ? labelled[2].trim() : text
+  const words = subject.split(/\s+/).filter((w) => /[\p{L}\p{N}]{2,}/u.test(w))
+  if (words.length < (labelled ? 1 : 3)) return null
+
+  // A fragment usually starts lowercase or with a dangling word.
+  if (/^[a-z]/.test(text) && !/^(?:expo|react|nativewind|node|sqlite|electron|typescript|next|vite|tailwind)\b/i.test(text)) return null
+  if (/\b(?:let me|let'?s|i need to|i should|i'?ll try|trying to|maybe|probably)\b/i.test(text)) return null
+  if (/\b(?:the|a|an|to|of|and|or|for|with|in|on|that|which|this)\s*$/i.test(text)) return null
+  return truncate(text, 200)
+}
+
+function recentFailures(turns, limit = 6) {
+  const out = []
+  for (let i = turns.length - 1; i >= 0 && out.length < limit; i--) {
+    for (const part of turns[i].parts) {
+      if (part.kind !== 'tool_result' || !part.error) continue
+      const text = truncate((part.text || 'tool failed').split('\n')[0], 160)
+      if (!out.includes(text)) out.push(text)
+    }
+    if (typeof turns[i].error === 'string' && turns[i].error) {
+      const text = truncate(turns[i].error.split('\n')[0], 160)
+      if (!out.includes(text)) out.push(text)
+    }
+  }
+  return out
+}
+
+/** The last few prose turns, skipping pure tool output and mangled text. */
+function recentDialogue(turns, limit = 6) {
+  const out = []
+  for (let i = turns.length - 1; i >= 0 && out.length < limit; i--) {
+    const turn = turns[i]
+    const prose = turn.parts
+      .filter((p) => p.kind === 'user' || p.kind === 'assistant')
+      .map((p) => p.text)
+      .join(' ')
+      .trim()
+    if (!prose) continue
+    // A handoff packet pasted after its encoding was mangled lives in the
+    // transcript as mojibake. Quoting it here would hand the damage to every
+    // agent that reads the page.
+    if (isMojibake(prose)) continue
+    out.push({ role: turn.role, text: truncate(prose, 240) })
+  }
+  return out.reverse()
+}
+
+/**
+ * Things the conversation says are not done yet.
+ *
+ * Like extractDecisions this is a heuristic. A missed item is a nuisance; a
+ * page full of false "TODO"s is worse, because then the whole page is ignored.
+ */
+function extractPending(turns, limit = 8) {
+  const out = []
+  const patterns = [
+    /(?:TODO|待办|未完成|下一步|还需要|尚未|还没)\s*[:：]\s*(.{6,})/i,
+    /(?:still need to|next step is|remaining work|left to do|not yet done)\s*:?\s+(.{6,})/i,
+  ]
+  for (let i = turns.length - 1; i >= 0 && out.length < limit; i--) {
+    for (const part of turns[i].parts) {
+      // Reasoning describes intentions that were usually already carried out.
+      if (part.kind !== 'assistant') continue
+      for (const line of (part.text || '').split('\n')) {
+        for (const re of patterns) {
+          const m = line.match(re)
+          if (!m || !m[1]) continue
+          const text = cleanFragment(m[1])
+          if (text && !out.includes(text)) out.push(text)
+        }
+      }
+    }
+  }
+  return out
+}
+
+function truncate(text, max) {
+  const t = String(text ?? '').trim()
+  return t.length <= max ? t : `${t.slice(0, max - 1)}…`
+}
+
+/**
+ * Write the wiki: INDEX.md, a project page, and an archived session file.
+ *
+ * Returns what was written plus a redaction report, so the caller can tell the
+ * user how many secrets were stripped rather than hiding it.
+ */
+export function writeWiki({ session, turns, summary, packet, config }) {
+  const root = wikiRoot(config)
+  const slug = projectSlug(session.cwd)
+
+  const projectsDir = path.join(root, 'projects')
+  const sessionsDir = path.join(root, 'sessions')
+  fs.mkdirSync(projectsDir, { recursive: true })
+  fs.mkdirSync(sessionsDir, { recursive: true })
+
+  const hits = []
+
+  // Redact everything on the way out. Doing it here, at the single place where
+  // bytes reach the disk, is what makes "the wiki never contains a credential"
+  // a property of the code rather than a property of the input.
+  const safeTurns = turns.map((turn) => ({
+    ...turn,
+    error: turn.error ? redactDeep(turn.error, hits) : turn.error,
+    parts: turn.parts.map((part) => ({
+      ...part,
+      text: part.text ? redactDeep(part.text, hits) : part.text,
+      input: part.input ? redactDeep(part.input, hits) : part.input,
+    })),
+  }))
+
+  const safeSummary = summary ? redactDeep(summary, hits).valueOf() : null
+  const page = renderProjectPage({ session, turns: safeTurns, summary: safeSummary, packet })
+  const projectFile = path.join(projectsDir, `${slug}.md`)
+  fs.writeFileSync(projectFile, page, 'utf8')
+
+  let sessionFile = null
+  if (packet?.markdown) {
+    const { text } = redact(packet.markdown)
+    sessionFile = path.join(sessionsDir, `${slug}_${session.harness}_${safeId(session.id)}.md`)
+    fs.writeFileSync(sessionFile, text, 'utf8')
+  }
+
+  const indexFile = writeIndex(root)
+
+  return {
+    root,
+    projectFile,
+    sessionFile,
+    indexFile,
+    redactions: hitCount(hits),
+    redactedKinds: [...new Set(hits.map((h) => h.name))],
+  }
+}
+
+function safeId(id) {
+  return String(id).replace(/[^\w.-]/g, '_').slice(0, 48)
+}
+
+/**
+ * Rebuild INDEX.md from the project pages on disk.
+ *
+ * Rebuilt rather than appended, so a deleted or renamed page cannot leave a
+ * dangling entry behind.
+ */
+export function writeIndex(root) {
+  const projectsDir = path.join(root, 'projects')
+  const indexFile = path.join(root, 'INDEX.md')
+
+  const entries = []
+  if (fs.existsSync(projectsDir)) {
+    for (const name of fs.readdirSync(projectsDir).filter((f) => f.endsWith('.md')).sort()) {
+      const file = path.join(projectsDir, name)
+      let text = ''
+      try {
+        text = fs.readFileSync(file, 'utf8')
+      } catch {
+        continue
+      }
+      const meta = parseFrontMatter(text)
+      const title = (text.match(/^# (.+)$/m) || [])[1] || name
+      let stat
+      try {
+        stat = fs.statSync(file)
+      } catch {
+        continue
+      }
+      entries.push({
+        slug: name.replace(/\.md$/, ''),
+        title,
+        project: meta.project || 'unknown',
+        updated: meta.updated || stat.mtime.toISOString(),
+        source: meta.source_harness || 'unknown',
+        missing: !meta.project || meta.project === 'unknown' ? false : !fs.existsSync(meta.project),
+      })
+    }
+  }
+
+  entries.sort((a, b) => b.updated.localeCompare(a.updated))
+
+  const body = []
+  body.push('---')
+  body.push(`generated: ${new Date().toISOString()}`)
+  body.push(`projects: ${entries.length}`)
+  body.push('---', '')
+  body.push('# sessionbus wiki', '')
+  body.push('跨会话、跨 Agent Harness 的项目索引。先读本页，再按需读取具体项目页。', '')
+  body.push('> 内容由会话自动生成并已脱敏，但可能过期。动手前请核对代码现状。', '')
+
+  if (!entries.length) {
+    body.push('（暂无项目页）', '')
+  } else {
+    body.push('| 项目 | 标题 | 来源 | 更新 | 项目页 |')
+    body.push('|---|---|---|---|---|')
+    for (const e of entries) {
+      const flag = e.missing ? ' ⚠目录不存在' : ''
+      body.push(
+        `| \`${e.project}\`${flag} | ${e.title.replace(/\|/g, '\\|')} | ${e.source} | ${e.updated.slice(0, 10)} | [${e.slug}](projects/${e.slug}.md) |`,
+      )
+    }
+    body.push('')
+  }
+
+  fs.writeFileSync(indexFile, body.join('\n'), 'utf8')
+  return indexFile
+}
+
+function parseFrontMatter(text) {
+  const match = text.match(/^---\n([\s\S]*?)\n---/)
+  const meta = {}
+  if (!match) return meta
+  for (const line of match[1].split('\n')) {
+    const idx = line.indexOf(':')
+    if (idx === -1) continue
+    meta[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+  }
+  return meta
+}
+
+/** Read the wiki index, for the UI and the CLI. */
+export function readWiki(config) {
+  const root = wikiRoot(config)
+  const indexFile = path.join(root, 'INDEX.md')
+  const projectsDir = path.join(root, 'projects')
+  let index = null
+  if (fs.existsSync(indexFile)) {
+    try {
+      index = fs.readFileSync(indexFile, 'utf8')
+    } catch {
+      index = null
+    }
+  }
+  let projects = []
+  if (fs.existsSync(projectsDir)) {
+    projects = fs
+      .readdirSync(projectsDir)
+      .filter((f) => f.endsWith('.md'))
+      .map((f) => {
+        const file = path.join(projectsDir, f)
+        let stat
+        try {
+          stat = fs.statSync(file)
+        } catch {
+          return null
+        }
+        return { slug: f.replace(/\.md$/, ''), file, updatedAt: stat.mtime.toISOString() }
+      })
+      .filter(Boolean)
+  }
+  return { root, indexFile, index, projects }
+}

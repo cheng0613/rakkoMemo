@@ -1,0 +1,285 @@
+// Wiki tests.
+//
+// The wiki is the delivery channel that works for harnesses with no
+// programmatic entry point: agents cannot be handed a packet, but they can read
+// a file. That makes these tests about two things - never writing a credential
+// to disk, and never writing a page so noisy that it gets ignored.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { writeWiki, writeIndex, readWiki, wikiRoot, projectSlug } from '../src/wiki.js'
+
+function tempWiki() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionbus-wiki-'))
+  return { dir, config: { wiki: { dir }, packet: { dir: '.relay/handoffs' } } }
+}
+
+const SECRET = 'sk-ant-api03-aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW'
+
+function turn(role, parts) {
+  return { role, at: Date.now(), parts }
+}
+
+test('wikiRoot defaults to the home directory, never a project', () => {
+  // A wiki inside a project can be committed by accident.
+  const root = wikiRoot({})
+  assert.equal(root, path.join(os.homedir(), '.sessionbus', 'wiki'))
+  assert.ok(!root.startsWith(process.cwd()))
+})
+
+test('projectSlug is stable and keeps same-named projects apart', () => {
+  assert.equal(projectSlug('C:/a/expo'), projectSlug('C:/a/expo/'))
+  assert.equal(projectSlug('C:\\a\\expo'), projectSlug('C:/a/expo'))
+  assert.notEqual(projectSlug('C:/a/expo'), projectSlug('C:/b/expo'))
+  assert.match(projectSlug('C:/a/expo'), /^expo-[\w]+$/)
+  // No path separators or other hostile characters reach the filename.
+  assert.ok(!projectSlug('C:/a/../b/expo').includes('/'))
+  assert.ok(!projectSlug('C:/a/expo').includes('\\'))
+})
+
+test('a credential never reaches a wiki file', () => {
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's1', harness: 'opencode', cwd: path.join(dir, 'proj'), title: 'T' },
+    turns: [
+      turn('user', [{ kind: 'user', text: 'set the key' }]),
+      turn('assistant', [
+        { kind: 'assistant', text: `Use ${SECRET} for the client` },
+        { kind: 'tool_call', tool: 'bash', input: { env: { OPENAI_API_KEY: SECRET } } },
+        { kind: 'tool_result', tool: 'bash', text: `export TOKEN=${SECRET}` },
+      ]),
+    ],
+    summary: `the key is ${SECRET}`,
+    packet: { markdown: `# packet\n${SECRET}\n`, file: path.join(dir, 'p.md') },
+    config,
+  })
+
+  assert.ok(result.redactions >= 3, `expected redactions, got ${result.redactions}`)
+
+  // Every file the wiki wrote, not just the page: the archive is on disk too.
+  const files = [result.projectFile, result.sessionFile, result.indexFile].filter(Boolean)
+  assert.equal(files.length, 3)
+  for (const file of files) {
+    const text = fs.readFileSync(file, 'utf8')
+    assert.ok(!text.includes(SECRET), `secret leaked into ${path.basename(file)}`)
+  }
+  assert.ok(result.redactedKinds.length > 0)
+})
+
+test('redaction is reported, not silent', () => {
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's2', harness: 'cindy', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [turn('assistant', [{ kind: 'assistant', text: `key ${SECRET}` }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+  assert.ok(result.redactions > 0)
+  assert.ok(result.redactedKinds.includes('api-key'))
+})
+
+test('a missing working directory is flagged in the page', () => {
+  const { dir, config } = tempWiki()
+  const gone = path.join(dir, 'deleted-project')
+  const result = writeWiki({
+    session: { id: 's3', harness: 'opencode', cwd: gone, title: 'T' },
+    turns: [turn('user', [{ kind: 'user', text: 'do the thing' }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  assert.match(page, /工作目录已不存在/)
+  assert.ok(page.includes(gone))
+})
+
+test('a page states that it may be stale', () => {
+  // A wiki outlives the session that wrote it. Without this, a stale page is
+  // indistinguishable from a current one.
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's4', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [turn('user', [{ kind: 'user', text: 'x' }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+  assert.match(fs.readFileSync(result.projectFile, 'utf8'), /可能已过期/)
+})
+
+test('decisions come from plan structure, not from scratchpad narration', () => {
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's5', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [
+      turn('assistant', [
+        {
+          kind: 'assistant',
+          text: [
+            '## 技术选型',
+            '- **UI 库**: NativeWind v4',
+            '- **打包**: electron-builder',
+          ].join('\n'),
+        },
+      ]),
+      // Reasoning scratchpad and mid-sentence fragments must not become decisions.
+      turn('assistant', [
+        { kind: 'reasoning', text: 'Let me try the full paths. Then s first and list and start executing' },
+        { kind: 'assistant', text: "npx isn't in PATH; I'll use the full path to npx.cmd" },
+      ]),
+    ],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  const section = page.slice(page.indexOf('## 已定决策')).split('\n## ')[0]
+
+  assert.match(section, /NativeWind v4/)
+  assert.match(section, /electron-builder/)
+  for (const junk of ['Let me try', 's first', 'list and start', 'full path to']) {
+    assert.ok(!section.includes(junk), `scratchpad noise leaked: ${junk}`)
+  }
+})
+
+test('a revised decision replaces the earlier one', () => {
+  // The real session planned NativeWind v5, then rewrote the plan to v4.
+  // Listing both would tell the next agent to use two UI libraries at once.
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's6', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [
+      turn('assistant', [
+        { kind: 'assistant', text: '## 技术选型\n- **UI 库**: NativeWind v5（Tailwind v4）' },
+      ]),
+      turn('assistant', [
+        { kind: 'assistant', text: '## 技术选型\n- **UI 库**: NativeWind v4（Tailwind v3）' },
+      ]),
+    ],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  const section = page.slice(page.indexOf('## 已定决策')).split('\n## ')[0]
+
+  assert.match(section, /NativeWind v4/, 'the newest decision must win')
+  assert.ok(!section.includes('NativeWind v5'), 'the superseded decision must be gone')
+})
+
+test('tool failures are listed and prose is not mistaken for them', () => {
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's7', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [
+      turn('assistant', [
+        { kind: 'tool_result', tool: 'bash', error: true, text: 'StatusCode: 404 GET /nope' },
+        { kind: 'tool_result', tool: 'bash', text: 'ok' },
+        { kind: 'assistant', text: 'The 404 was unrelated' },
+      ]),
+    ],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  assert.match(page, /404 GET \/nope/)
+  assert.ok(!page.includes('- ok'), 'a successful result is not a known problem')
+})
+
+test('INDEX is rebuilt from disk, so deleted pages leave no dangling rows', () => {
+  const { dir, config } = tempWiki()
+  const a = writeWiki({
+    session: { id: 'a', harness: 'opencode', cwd: path.join(dir, 'one'), title: 'One' },
+    turns: [turn('user', [{ kind: 'user', text: 'x' }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+  writeWiki({
+    session: { id: 'b', harness: 'claude', cwd: path.join(dir, 'two'), title: 'Two' },
+    turns: [turn('user', [{ kind: 'user', text: 'y' }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+
+  let index = fs.readFileSync(a.indexFile, 'utf8')
+  assert.match(index, /projects: 2/)
+
+  fs.rmSync(a.projectFile)
+  index = fs.readFileSync(writeIndex(a.root), 'utf8')
+  assert.match(index, /projects: 1/)
+  assert.ok(!index.includes('One'), 'a deleted page must not stay in the index')
+})
+
+test('INDEX flags projects whose directory is gone', () => {
+  const { dir, config } = tempWiki()
+  const gone = path.join(dir, 'vanished')
+  const result = writeWiki({
+    session: { id: 'c', harness: 'opencode', cwd: gone, title: 'Gone' },
+    turns: [turn('user', [{ kind: 'user', text: 'x' }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+  assert.match(fs.readFileSync(result.indexFile, 'utf8'), /目录不存在/)
+})
+
+test('readWiki reports what exists without throwing on an empty root', () => {
+  const { config } = tempWiki()
+  const empty = readWiki(config)
+  assert.equal(empty.index, null)
+  assert.deepEqual(empty.projects, [])
+})
+
+test('an LLM summary is used when present', () => {
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's8', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [turn('user', [{ kind: 'user', text: 'the original goal' }])],
+    summary: '## 摘要\nA tight summary of the work.',
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  assert.match(page, /A tight summary of the work/)
+})
+
+test('mangled text is kept out of the page', () => {
+  // A real handoff packet was pasted into a Cindy session after its encoding
+  // had already been mangled in transit. Quoting it would pass the damage on.
+  const { dir, config } = tempWiki()
+  const mangled = '浜ゆ帴锛欵xpo 54妯睆搴旂敤璺ㄥ钩鍙版柟妗? 鏈敓鎴樿銆備互涓嬩负纭畾鎬у唴瀹癸紙浠ｇ爜鐘舵€併€佹渶杩戝璇濄€佸伐鍏疯褰曪級銆?'
+  const result = writeWiki({
+    session: { id: 's9', harness: 'cindy', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [
+      turn('assistant', [{ kind: 'assistant', text: mangled }]),
+      turn('assistant', [{ kind: 'assistant', text: '在当前项目中使用 expo 54 实现一个横屏应用' }]),
+    ],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  assert.ok(!page.includes('浜ゆ帴'), 'mojibake must not reach the page')
+  assert.ok(!page.includes('鐩爣'), 'mojibake must not reach the page')
+  // The readable turn still makes it in.
+  assert.match(page, /实现一个横屏应用/)
+})
+
+test('mangled text inside a user turn is also skipped', () => {
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's10', harness: 'cindy', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [turn('user', [{ kind: 'user', text: '鐩爣鍦ㄥ綋鍏堥」鐩腑浣跨敤expo 54瀹炵幇涓€涓í灞忓簲鐢' }])],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  assert.ok(!page.includes('鐩爣'))
+})

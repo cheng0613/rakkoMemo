@@ -1,0 +1,28 @@
+{
+  "name": "sessionbus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Harness-agnostic session relay: read-only mirror of every agent harness on this machine, normalized through declarative manifests.",
+  "bin": {
+    "sessionbus": "./bin/sessionbus.js"
+  },
+  "main": "apps/desktop/main.js",
+  "scripts": {
+    "start": "node bin/sessionbus.js",
+    "doctor": "node bin/sessionbus.js doctor",
+    "scan": "node bin/sessionbus.js scan",
+    "desktop": "electron apps/desktop/main.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {
+    "opencode-ai": "^1.19.6"
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "^2.1.337",
+    "@openai/codex": "^0.174.0",
+    "electron": "^45.6.1"
+  }
+}

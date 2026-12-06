@@ -1,0 +1,67 @@
+// Configuration loading. relay.config.json holds secrets (API keys) and is
+// gitignored; relay.config.example.json is the checked-in template.
+
+import fs from 'node:fs'
+import path from 'node:path'
+
+export const DEFAULT_CONFIG = {
+  summarizer: {
+    providers: [],
+    maxTranscriptChars: 60000,
+    temperature: 0.2,
+  },
+  packet: {
+    dir: '.relay/handoffs',
+    recentTurns: 6,
+  },
+  // The wiki lives outside any project, so it is never committed by accident
+  // and never lands in a directory the user did not ask for. Agents reach it
+  // by path, so the user has to point them at it.
+  wiki: {
+    dir: null, // null = ~/.sessionbus/wiki
+    maxSessionChars: 20000,
+  },
+  inject: {
+    opencode: { enabled: false, bin: 'opencode', port: 4599, startTimeoutMs: 30000, noReply: true },
+    claude: { enabled: false, bin: 'claude' },
+    codex: { enabled: false, bin: 'codex' },
+    file: { enabled: true, clipboard: true },
+  },
+}
+
+export function loadConfig(root) {
+  const file = path.join(root, 'relay.config.json')
+  const config = structuredClone(DEFAULT_CONFIG)
+  if (!fs.existsSync(file)) return { config, file: null, loaded: false }
+
+  let user
+  try {
+    user = JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (err) {
+    throw new Error(`relay.config.json is not valid JSON: ${err.message}`)
+  }
+
+  for (const section of ['summarizer', 'packet', 'wiki', 'inject']) {
+    if (!user[section] || typeof user[section] !== 'object') continue
+    for (const [key, value] of Object.entries(user[section])) {
+      if (key.startsWith('$')) continue
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        config[section][key] = { ...config[section][key], ...value }
+      } else {
+        config[section][key] = value
+      }
+    }
+  }
+
+  config.summarizer.providers = (config.summarizer.providers || []).filter(
+    (provider) => provider && provider.baseUrl && provider.model,
+  )
+  return { config, file, loaded: true }
+}
+
+/** True when at least one summarizer provider has a usable key. */
+export function summarizerReady(config) {
+  return config.summarizer.providers.some(
+    (provider) => provider.apiKey && !/^PASTE_|^YOUR_|^<.*>$/.test(provider.apiKey),
+  )
+}

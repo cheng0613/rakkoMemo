@@ -1,0 +1,265 @@
+:root {
+  --bg: #0f1115;
+  --panel: #161a21;
+  --panel-2: #1c212a;
+  --line: #2a303b;
+  --text: #dfe3ea;
+  --muted: #8b93a1;
+  --accent: #5aa9ff;
+  --ok: #4ec98b;
+  --warn: #e6b450;
+  --bad: #ef6b6b;
+  --bad-bg: #3a1f22;
+  --warn-bg: #38301c;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+h1 { font-size: 15px; margin: 0; letter-spacing: 0.02em; }
+.sub { color: var(--muted); font-size: 12px; }
+.spacer { flex: 1; }
+.muted { color: var(--muted); }
+.pad { padding: 16px; }
+
+button {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+
+#harnesses {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  cursor: pointer;
+  user-select: none;
+}
+.chip.off { opacity: 0.45; }
+.chip .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.chip.ok .dot { background: var(--ok); }
+.chip.miss .dot { background: var(--bad); }
+.chip .count { color: var(--muted); font-variant-numeric: tabular-nums; }
+.chip .why { color: var(--bad); font-size: 11px; }
+
+main { flex: 1; display: flex; min-height: 0; }
+
+aside {
+  width: 380px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line);
+  min-height: 0;
+}
+
+.filters {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.filters .tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.filters .tag.on { color: var(--text); border-color: var(--accent); }
+
+#sessions { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
+
+#sessions li {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+#sessions li:hover { background: var(--panel); }
+#sessions li.sel { background: var(--panel-2); box-shadow: inset 2px 0 0 var(--accent); }
+#sessions li.suggest { box-shadow: inset 3px 0 0 var(--warn); }
+#sessions li.sel.suggest { box-shadow: inset 3px 0 0 var(--accent); }
+
+.row1 { display: flex; align-items: center; gap: 6px; }
+.title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  flex: none;
+}
+.badge.s-running, .badge.s-active { color: var(--ok); border-color: #245c44; }
+.badge.s-near_full { color: var(--warn); border-color: #5c4a24; background: var(--warn-bg); }
+.badge.s-stalled { color: var(--warn); border-color: #5c4a24; }
+.badge.s-quota_dead { color: var(--bad); border-color: #6b2c30; background: var(--bad-bg); }
+
+.row2 {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  align-items: center;
+}
+.harness { font-family: var(--mono); }
+.meter {
+  width: 54px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+  flex: none;
+}
+.meter > i { display: block; height: 100%; background: var(--ok); }
+.meter.hot > i { background: var(--warn); }
+.meter.full > i { background: var(--bad); }
+
+#detail { flex: 1; overflow-y: auto; min-width: 0; }
+
+.detail-head { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+.detail-head h2 { margin: 0 0 6px; font-size: 15px; }
+.kv { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--muted); font-size: 12px; }
+.kv code { font-family: var(--mono); color: var(--text); }
+.reasons { margin-top: 8px; color: var(--warn); font-size: 12px; }
+
+.handoff-wrap { margin-top: 12px; }
+.handoff { display: flex; align-items: center; gap: 8px; }
+.handoff select {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font: inherit;
+}
+button.primary { border-color: var(--accent); color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+.handoff-out {
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--muted);
+}
+.handoff-out.ok { color: var(--ok); }
+.handoff-out.err { color: var(--bad); }
+
+/* Desktop shell: no chrome, and a hint that the window hides rather than quits. */
+body.desktop header::after {
+  content: 'Ctrl+Alt+J 唤起 · 关闭窗口后仍在托盘';
+  color: var(--muted);
+  font-size: 11px;
+  margin-left: 12px;
+  order: 9;
+}
+
+.turn { padding: 12px 18px; border-bottom: 1px solid var(--line); }
+.turn-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.role {
+  font-family: var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+}
+.role.user { color: var(--accent); border-color: #23486e; }
+.role.assistant { color: var(--ok); border-color: #245c44; }
+.role.tool { color: var(--muted); }
+
+.part { margin: 6px 0; }
+.part pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.part .tag {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: var(--mono);
+  margin-right: 6px;
+}
+.part.reasoning pre { color: var(--muted); font-style: italic; }
+.part.tool_call pre,
+.part.tool_result pre,
+.part.patch pre,
+.part.meta pre {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 6px 8px;
+  max-height: 240px;
+  overflow: auto;
+}
+.part.tool_result.err pre { border-color: #6b2c30; color: #f2a0a0; }
+.fold { color: var(--muted); font-size: 11px; cursor: pointer; }
+
+/* A handoff that succeeded but needs a human is not an error, and not a
+   success either: it is the one case the user must not miss. */
+.handoff-out.warn { color: var(--warn, #d9a441); }
+.handoff-note { font-size: 12px; color: var(--muted); margin: 6px 0; line-height: 1.5; }
+
+/* Running clients. Distinct from harnesses: a client can be listening while
+   sessionbus has no way to read its sessions, and that gap is the point. */
+#clients { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 16px 8px; }
+#clients .clients-head { font-size: 12px; color: var(--muted); margin-right: 4px; }

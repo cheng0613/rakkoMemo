@@ -1,0 +1,34 @@
+{
+  "id": "pi",
+  "name": "Pi",
+  "notes": "One JSONL per session. Two locations are read: Cindy hosts pi sessions under pi-agent-home/sessions, and sessionbus's own pi injector writes handoffs to ~/.sessionbus/pi-sessions. Line types: session (header), message (turn), model_change, thinking_level_change. Content blocks are Anthropic-like but tool calls use `toolCall`/`toolResult`.",
+  "storage": {
+    "type": "jsonl",
+    "path": [
+      "{appData}/Cindy/pi-agent-home/sessions/*.jsonl",
+      "{home}/.sessionbus/pi-sessions/*.jsonl"
+    ]
+  },
+  "sessions": {
+    "scan": {
+      "include": ["message"],
+      "idPath": "id",
+      "titlePath": "session.title",
+      "cwdPath": "cwd",
+      "modelPath": "modelId",
+      "createdAtPath": "timestamp",
+      "updatedAtPath": "timestamp",
+      "usagePath": "message.usage"
+    }
+  },
+  "messages": {
+    "include": ["message"],
+    "rolePath": "message.role",
+    "contentPath": "message.content",
+    "atPath": "timestamp",
+    "roleMap": {
+      "toolResult": "tool",
+      "system": "system"
+    }
+  }
+}

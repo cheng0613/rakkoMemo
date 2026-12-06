@@ -1,0 +1,776 @@
+// Manifest interpreter: turns a declarative adapter manifest into normalized
+// Sessions and Turns. Adding a harness is meant to mean writing a JSON file in
+// manifests/, not writing code here.
+//
+// Supported storage kinds:
+//   sqlite  - query a read-only SQLite file (sessions and/or messages tables)
+//   jsonl   - one JSON object per line, optionally with a header line
+//
+// Safety: every SQLite handle is opened read-only. This process never writes
+// to another harness's database.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { resolveGlob } from './glob.js'
+import {
+  makePart,
+  normalizeRole,
+  partsFromContent,
+  stringifyContent,
+  truncate,
+} from './schema.js'
+
+const PLACEHOLDER = /\$\{?(\w+)\}?/g
+
+/** Read a manifest from disk and validate its shape. */
+export function loadManifest(file) {
+  const raw = fs.readFileSync(file, 'utf8')
+  const manifest = JSON.parse(raw)
+  if (!manifest.id) throw new Error(`${file}: manifest needs an "id"`)
+  if (!manifest.storage?.type) throw new Error(`${file}: manifest needs "storage.type"`)
+  if (!['sqlite', 'jsonl', 'jsondir'].includes(manifest.storage.type)) {
+    throw new Error(`${file}: unsupported storage type ${manifest.storage.type}`)
+  }
+  manifest.file = file
+  return manifest
+}
+
+export function loadManifests(dir) {
+  if (!fs.existsSync(dir)) return []
+  return fs
+    .readdirSync(dir)
+    .filter((name) => name.endsWith('.json'))
+    .sort()
+    .map((name) => loadManifest(path.join(dir, name)))
+}
+
+/** Resolve a manifest's storage paths; returns [] when the harness is absent. */
+export function resolveStorage(manifest, env = process.env) {
+  const patterns = [].concat(manifest.storage.path)
+  const directories = manifest.storage.type === 'jsondir'
+  const files = []
+  for (const pattern of patterns) {
+    for (const file of resolveGlob(pattern, { env, directories })) {
+      if (!files.includes(file)) files.push(file)
+    }
+  }
+  if (manifest.storage.maxFiles) files.length = Math.min(files.length, manifest.storage.maxFiles)
+  return files
+}
+
+/** Report whether a manifest's storage is present and readable. */
+export function probeManifest(manifest, env = process.env) {
+  const files = resolveStorage(manifest, env)
+  const base = {
+    id: manifest.id,
+    name: manifest.name || manifest.id,
+    files,
+    ok: false,
+    sessions: 0,
+    error: null,
+  }
+  if (files.length === 0) return { ...base, error: 'storage not found' }
+  try {
+    const sessions = readSessions(manifest, { env })
+    return { ...base, ok: true, sessions: sessions.length }
+  } catch (err) {
+    return { ...base, error: err.message }
+  }
+}
+
+/** Read every session a manifest knows about. */
+export function readSessions(manifest, { env = process.env, limit = 200 } = {}) {
+  const files = resolveStorage(manifest, env)
+  if (files.length === 0) return []
+  const reader =
+    manifest.storage.type === 'sqlite'
+      ? readSqliteSessions
+      : manifest.storage.type === 'jsondir'
+        ? readJsonDirSessions
+        : readJsonlSessions
+  const sessions = []
+  for (const file of files) {
+    let produced
+    try {
+      produced = reader(manifest, file, limit)
+    } catch (err) {
+      // A corrupt or locked file must not take the whole scan down.
+      if (env.SESSIONBUS_DEBUG) console.error(`[${manifest.id}] ${file}: ${err.message}`)
+      continue
+    }
+    sessions.push(...produced)
+  }
+  sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  return sessions.slice(0, limit)
+}
+
+/** Read the full transcript of one session, newest turns last. */
+export function readTurns(manifest, session, { env = process.env, maxTurns = 400 } = {}) {
+  if (manifest.storage.type === 'sqlite') return readSqliteTurns(manifest, session, maxTurns)
+  if (manifest.storage.type === 'jsondir') return readJsonDirTurns(manifest, session, maxTurns)
+  return readJsonlTurns(manifest, session, maxTurns)
+}
+
+/**
+ * Read only the last `count` turns of a session.
+ *
+ * This parses the whole transcript and keeps the tail. That is fine at the
+ * current scale (a few dozen sessions), but it is the obvious thing to optimize
+ * later if the session count grows: SQLite could push the limit into the query,
+ * and JSONL could seek from the end of the file.
+ */
+export function readTurnTail(manifest, session, count = 3) {
+  const turns = readTurns(manifest, session, { maxTurns: count })
+  return turns.slice(-count)
+}
+
+/* ------------------------------------------------------------------ sqlite */
+
+function openReadonly(file) {
+  // node:sqlite accepts a URI when it starts with file:. `immutable=1` would be
+  // faster but ignores the WAL, so a live harness's newest turns would vanish.
+  return new DatabaseSync(`file:${file.replace(/\\/g, '/')}?mode=ro`, { readOnly: true })
+}
+
+function readSqliteSessions(manifest, file, limit) {
+  const db = openReadonly(file)
+  try {
+    const spec = manifest.sessions
+    if (!spec?.sql) throw new Error('manifest needs sessions.sql for sqlite storage')
+    const rows = db.prepare(spec.sql).all()
+    const sessions = []
+    for (const row of rows) {
+      const session = mapRow(row, spec.map, manifest)
+      if (!session) continue
+      session.harness = manifest.id
+      session.sourceFile = file
+      sessions.push(session)
+    }
+    return sessions.slice(0, limit)
+  } finally {
+    db.close()
+  }
+}
+
+function readSqliteTurns(manifest, session, maxTurns) {
+  const spec = manifest.messages
+  if (!spec?.sql) return []
+  const db = openReadonly(session.sourceFile)
+  try {
+    const params = {}
+    for (const [name, column] of Object.entries(spec.params || { id: 'session_id' })) {
+      params[name] = session[column] ?? session.raw?.[column]
+    }
+    const rows = db.prepare(spec.sql).all(params)
+    if (spec.groupBy) return groupedTurns(rows, spec, maxTurns)
+    return rowsToTurns(rows, spec, maxTurns)
+  } finally {
+    db.close()
+  }
+}
+
+/* ------------------------------------------------------------------- jsonl */
+
+function readJsonlLines(file) {
+  const text = fs.readFileSync(file, 'utf8')
+  const rows = []
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    try {
+      rows.push(JSON.parse(trimmed))
+    } catch {
+      // Partially written tail line: ignore rather than fail the whole file.
+    }
+  }
+  return rows
+}
+
+function readJsonlSessions(manifest, file, limit) {
+  // Stamp every row with its file so the summarizer knows where it came from.
+  const rows = readJsonlLines(file).map((row) => ({ ...row, sourceFile: file }))
+  const spec = manifest.sessions
+  if (spec?.fromHeader) {
+    const header = rows.find((row) => row.type === spec.fromHeader)
+    if (!header) return []
+    const session = mapRow(header, spec.map, manifest)
+    if (!session) return []
+    session.harness = manifest.id
+    session.sourceFile = file
+    return [session]
+  }
+  // No explicit session list: treat each file as one session and summarize.
+  const meta = summarizeJsonl(rows, manifest)
+  return meta ? [meta] : []
+}
+
+/**
+ * Derive session metadata from a transcript file itself, for harnesses whose
+ * storage is a bare per-session JSONL with no index.
+ */
+function summarizeJsonl(rows, manifest) {
+  const spec = manifest.sessions?.scan || {}
+  const include = spec.include ? new Set(spec.include) : null
+  const turnRows = rows.filter((row) => !include || include.has(row.type))
+  if (turnRows.length === 0) return null
+
+  const header = rows.find((row) => row.type === 'session') || {}
+  const first = turnRows[0]
+  const last = turnRows[turnRows.length - 1]
+
+  const id = pick(header, spec.idPath) ?? pick(first, spec.idPath) ?? first.sourceFile
+  const session = {
+    id: String(id),
+    harness: manifest.id,
+    // A title on the header line wins; otherwise fall back to the first user
+    // message, which is what every one of these harnesses shows in its list.
+    title: pick(header, spec.titlePath) ?? truncate(firstUserText(turnRows) || '', 80),
+    cwd: pick(header, spec.cwdPath) ?? pick(first, spec.cwdPath),
+    model: scanRows(rows, spec.modelPath),
+    updatedAt: toEpoch(pick(last, spec.updatedAtPath)),
+    createdAt: toEpoch(pick(first, spec.createdAtPath)),
+    tokensTotal: sumUsage(turnRows, spec.usagePath),
+    contextUsed: lastUsage(turnRows, spec.usagePath),
+    contextLimit: pick(header, spec.contextLimitPath),
+    cost: pickCost(rows, spec.costType),
+    turnCount: turnRows.length,
+  }
+  session.sourceFile = first.sourceFile || header.sourceFile
+  return session
+}
+
+/**
+ * Find a value anywhere in the file, scanning backwards so the most recent
+ * declaration wins. Used for fields like model that appear on their own
+ * bookkeeping line rather than on a turn.
+ */
+function scanRows(rows, dotted) {
+  if (!dotted) return undefined
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const value = pick(rows[i], dotted)
+    if (value !== undefined && value !== null && value !== '') return value
+  }
+  return undefined
+}
+
+function firstUserText(rows) {
+  for (const row of rows) {
+    const message = row.message
+    if (!message || message.role !== 'user') continue
+    const parts = partsFromContent(message.content, 'user')
+    const text = parts.find((part) => part.kind === 'user')?.text
+    if (text) return text.replace(/\s+/g, ' ').trim()
+  }
+  return null
+}
+
+function usageOf(row, usagePath) {
+  const usage = pick(row, usagePath)
+  if (!usage || typeof usage !== 'object') return null
+  const input = Number(usage.inputTokens ?? usage.input_tokens ?? usage.input ?? 0)
+  const output = Number(usage.outputTokens ?? usage.output_tokens ?? usage.output ?? 0)
+  const cacheRead = Number(usage.cacheReadInputTokens ?? usage.cache_read_input_tokens ?? 0)
+  const cacheWrite = Number(usage.cacheCreationInputTokens ?? usage.cache_creation_input_tokens ?? 0)
+  const total = input + output + cacheRead + cacheWrite
+  return total > 0 ? total : null
+}
+
+function sumUsage(rows, usagePath) {
+  if (!usagePath) return undefined
+  let total = 0
+  let seen = false
+  for (const row of rows) {
+    const value = usageOf(row, usagePath)
+    if (value) {
+      total += value
+      seen = true
+    }
+  }
+  return seen ? total : undefined
+}
+
+/** Context occupancy is the last reported usage, not the cumulative sum. */
+function lastUsage(rows, usagePath) {
+  if (!usagePath) return undefined
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const value = usageOf(rows[i], usagePath)
+    if (value) return value
+  }
+  return undefined
+}
+
+function pickCost(rows, costType) {
+  if (!costType) return undefined
+  let last
+  for (const row of rows) {
+    if (row.type === costType && typeof row.totalCostUSD === 'number') last = row.totalCostUSD
+  }
+  return last
+}
+function readJsonlTurns(manifest, session, maxTurns) {
+  const spec = manifest.messages
+  if (!spec) return []
+  const rows = readJsonlLines(session.sourceFile)
+  const include = spec.include ? new Set(spec.include) : null
+  const filtered = rows.filter((row) => !include || include.has(row.type))
+  return rowsToTurns(filtered, spec, maxTurns)
+}
+
+/* -------------------------------------------------------------- json dir */
+
+/**
+ * Read a directory tree where each message is its own JSON file.
+ *
+ * CodeBuddy stores sessions as `history/<wsHash>/<conversationId>/messages/<uuid>.json`,
+ * with a sibling `index.json` holding the conversation list. Other harnesses use
+ * the same shape with different names, so everything here is driven by the
+ * manifest rather than hardcoded.
+ *
+ * The point of a third storage type: SQLite and JSONL both assume one file holds
+ * either a table or a stream of rows. Neither fits a per-message file tree, and
+ * forcing it into JSONL would mean inventing a fake concatenation step.
+ */
+function readJsonDirSessions(manifest, dir, limit) {
+  const spec = manifest.sessions
+  if (!spec) return []
+
+  // The conversation index is a sibling file, not the directory itself.
+  const indexFile = path.join(dir, spec.indexFile || 'index.json')
+  let index
+  try {
+    index = JSON.parse(fs.readFileSync(indexFile, 'utf8'))
+  } catch {
+    return []
+  }
+
+  const list = pick(index, spec.listPath || 'conversations')
+  if (!Array.isArray(list)) return []
+
+  const sessions = []
+  for (const entry of list) {
+    const id = pick(entry, spec.idPath || 'id')
+    if (!id) continue
+
+    // A conversation directory may be absent: the index can outlive a session
+    // that was deleted or never written.
+    const convDir = path.join(dir, String(id))
+    const msgDir = path.join(convDir, spec.messagesDir || 'messages')
+
+    // mapRow only populates the fields named in `spec.map`, and returns null
+    // when the result has no id. The id lives under `idPath` instead, so build
+    // the mapping with it included rather than relying on the entry to carry one.
+    const session = mapRow(entry, { id: spec.idPath || 'id', ...spec.map }, manifest)
+    if (!session) continue
+    session.id = String(id)
+    session.harness = manifest.id
+    session.sourceFile = msgDir
+    session.conversationDir = convDir
+
+    // The workspace folder is not in the index. Older profiles encode it as a
+    // base64 directory name two levels up (`<base64>/history/<wsHash>`), but
+    // newer ones use a UUID there, so the directory name alone is not reliable.
+    // `cwdFromAncestor` tries that first; `cwdFromText` then recovers the path
+    // from the messages themselves, which always carry a `<user_info>` block.
+    if (spec.cwdFromAncestor) {
+      let ancestor = dir
+      for (let i = 0; i < spec.cwdFromAncestor; i += 1) ancestor = path.dirname(ancestor)
+      const decoded = decodeBase64Path(path.basename(ancestor))
+      if (decoded) session.cwd = decoded
+    }
+    if (!session.cwd && spec.cwdFromText) {
+      const found = cwdFromMessages(msgDir, spec.cwdFromText)
+      if (found) session.cwd = found
+    }
+    sessions.push(session)
+    if (sessions.length >= limit) break
+  }
+  return sessions
+}
+
+function readJsonDirTurns(manifest, session, maxTurns) {
+  const spec = manifest.messages
+  if (!spec) return []
+  const dir = session.sourceFile
+  if (!dir) return []
+
+  let files
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'))
+  } catch {
+    // A missing messages directory is an empty conversation, not an error.
+    return []
+  }
+
+  const rows = []
+  for (const file of files) {
+    let row
+    try {
+      row = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
+    } catch {
+      // One unreadable message must not lose the rest of the conversation.
+      continue
+    }
+    rows.push(row)
+  }
+
+  // Files are named by uuid, so the directory order is arbitrary. Sort by the
+  // timestamp the manifest points at; fall back to createdAt.
+  const atPath = spec.atPath || 'createdAt'
+  rows.sort((a, b) => {
+    const ta = toEpoch(pick(a, atPath)) ?? 0
+    const tb = toEpoch(pick(b, atPath)) ?? 0
+    return ta - tb
+  })
+
+  return rowsToTurns(rows, spec, maxTurns)
+}
+
+/**
+ * Recover a working directory from a pattern matched against message text.
+ *
+ * Used when the directory name does not encode the path. Only the first match
+ * is taken, and only from the first few messages: the workspace folder is stated
+ * once at the start, and scanning a whole transcript for it would be slow for no
+ * benefit.
+ */
+function cwdFromMessages(msgDir, pattern) {
+  let files
+  try {
+    files = fs.readdirSync(msgDir).filter((f) => f.endsWith('.json'))
+  } catch {
+    return null
+  }
+  const re = new RegExp(pattern)
+  for (const file of files.slice(0, 20)) {
+    let text
+    try {
+      text = fs.readFileSync(path.join(msgDir, file), 'utf8')
+    } catch {
+      continue
+    }
+    const match = text.match(re)
+    if (match?.[1]) return match[1]
+  }
+  return null
+}
+
+/** Decode a base64-encoded filesystem path, or null if it is not one. */function decodeBase64Path(encoded) {
+  try {
+    const text = Buffer.from(encoded, 'base64').toString('utf8')
+    // Guard against base64 that decodes to binary junk.
+    if (!text || /[\u0000-\u0008\u000e-\u001f]/.test(text)) return null
+    if (!/^[a-zA-Z]:[\\/]/.test(text) && !text.startsWith('/')) return null
+    return text
+  } catch {
+    return null
+  }
+}
+
+/* ------------------------------------------------------------ shared mapping */
+
+/**
+ * Turn raw rows into Turns. `spec.contentPath` points at the content field;
+ * `spec.rolePath` at the role. Content may be a string, a block array, or a
+ * harness-specific JSON envelope, which `spec.envelope` describes.
+ */
+function rowsToTurns(rows, spec, maxTurns) {
+  const turns = []
+  for (const row of rows) {
+    const role = pick(row, spec.rolePath) ?? row.role
+    const turnRole = spec.roleMap?.[role] ?? normalizeRole(role)
+    if (turnRole === 'meta' && !spec.keepMeta) continue
+    const content = pick(row, spec.contentPath) ?? row.content
+    // Pass the *mapped* role so envelope parsers classify consistently.
+    const parts = partsForRow(content, turnRole, spec)
+    if (parts.length === 0) continue
+    turns.push({
+      role: turnRole,
+      rawRole: role,
+      at: toEpoch(pick(row, spec.atPath)),
+      error: pick(row, spec.errorPath),
+      parts,
+    })
+  }
+  if (turns.length > maxTurns) return turns.slice(-maxTurns)
+  return turns
+}
+
+/**
+ * Some harnesses split one logical turn across several rows (OpenCode stores
+ * each content block as its own `part` row). `spec.groupBy` names the column
+ * that identifies the turn; rows sharing it are merged into one Turn.
+ */
+function groupedTurns(rows, spec, maxTurns) {
+  const groups = new Map()
+  for (const row of rows) {
+    const key = row[spec.groupBy] ?? row.id
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(row)
+  }
+
+  const turns = []
+  for (const [key, group] of groups) {
+    const role = pick(group[0], spec.rolePath) ?? group[0].role
+    const turnRole = spec.roleMap?.[role] ?? normalizeRole(role)
+    if (turnRole === 'meta' && !spec.keepMeta) continue
+
+    const parts = []
+    for (const row of group) {
+      const content = pick(row, spec.contentPath) ?? row.content
+      parts.push(...partsForRow(content, turnRole, spec))
+    }
+    if (parts.length === 0) continue
+    turns.push({
+      role: turnRole,
+      rawRole: role,
+      at: toEpoch(pick(group[0], spec.atPath)),
+      error: pick(group[0], spec.errorPath),
+      parts,
+    })
+  }
+  return turns.length > maxTurns ? turns.slice(-maxTurns) : turns
+}
+
+/**
+ * Some harnesses store content as a JSON envelope rather than a plain string
+ * or block array. `spec.envelope` declares how to unwrap it:
+ *   { kind: 'cindy' }    - {kind:'thinking'|'toolUseId'|'text', ...}
+ *   { kind: 'opencode' } - {type:'text'|'reasoning'|'tool'|'patch'|...}
+ */
+function partsForRow(content, role, spec) {
+  if (spec.envelope === 'cindy') return cindyParts(content, role)
+  if (spec.envelope === 'opencode') return opencodeParts(content, role)
+  if (spec.envelope === 'openai') return openaiParts(content, role)
+  if (typeof content === 'string') {
+    // A JSON-encoded payload inside a text column is common; try to unwrap.
+    const trimmed = content.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return partsFromContent(JSON.parse(trimmed), role)
+      } catch {
+        /* fall through to plain text */
+      }
+    }
+    return partsFromContent(content, role)
+  }
+  return partsFromContent(content, role)
+}
+
+/** OpenCode part envelopes. */
+function opencodeParts(content, role) {
+  if (content === null || content === undefined) return []
+  if (typeof content === 'string') {
+    const trimmed = content.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        return opencodeParts(JSON.parse(trimmed), role)
+      } catch {
+        return partsFromContent(content, role)
+      }
+    }
+    return partsFromContent(content, role)
+  }
+  if (Array.isArray(content)) return content.flatMap((item) => opencodeParts(item, role))
+  if (typeof content !== 'object') return []
+
+  switch (content.type) {
+    case 'text':
+      return partsFromContent(content.text, role)
+    case 'reasoning':
+      return [makePart('reasoning', { text: content.text })]
+    case 'tool': {
+      const state = content.state || {}
+      const failed = state.status === 'error'
+      const out = stringifyContent(state.output ?? state.error ?? state.metadata?.output ?? '')
+      if (role === 'user') {
+        return [makePart('tool_result', { tool: content.tool, text: out, error: failed })]
+      }
+      return [
+        makePart('tool_call', { tool: content.tool, input: state.input, text: content.callID }),
+        makePart('tool_result', { tool: content.tool, text: truncate(out, 4000), error: failed }),
+      ]
+    }
+    case 'patch':
+      return [makePart('patch', { text: stringifyContent(content.files ?? content.patch ?? content) })]
+    case 'file':
+      return [makePart('meta', { text: stringifyContent(content) })]
+    default:
+      // step-start / step-finish and friends carry no conversation content.
+      return []
+  }
+}
+
+/**
+ * OpenAI-style message envelope: `{ role, content: [blocks] }`.
+ *
+ * CodeBuddy stores each message as a JSON *string* holding this shape, so the
+ * generic path in `partsForRow` would unwrap it to an object and then treat the
+ * whole envelope as one block. The blocks themselves are already the shape
+ * `partsFromContent` understands, so all this needs to do is find `content` and
+ * hand it over.
+ *
+ * Also used for `role: 'tool'` messages, whose blocks are `tool-result`.
+ */
+function openaiParts(content, role) {
+  if (content === null || content === undefined) return []
+  if (typeof content === 'string') {
+    const trimmed = content.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return openaiParts(JSON.parse(trimmed), role)
+      } catch {
+        return partsFromContent(content, role)
+      }
+    }
+    return partsFromContent(content, role)
+  }
+  if (Array.isArray(content)) return partsFromContent(content, role)
+  if (typeof content !== 'object') return []
+
+  if (Array.isArray(content.content)) return partsFromContent(content.content, role)
+  // Some payloads inline a single string rather than a block array.
+  if (typeof content.content === 'string') return partsFromContent(content.content, role)
+  // Not an envelope after all; let the generic block parser decide.
+  return partsFromContent(content, role)
+}
+
+function cindyParts(content, role) {
+  if (content === null || content === undefined) return []
+  if (typeof content === 'string') {
+    const trimmed = content.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return cindyParts(JSON.parse(trimmed), role)
+      } catch {
+        return partsFromContent(content, role)
+      }
+    }
+    return partsFromContent(content, role)
+  }
+  if (Array.isArray(content)) {
+    return content.flatMap((item) => cindyParts(item, role))
+  }
+  if (typeof content !== 'object') return []
+
+  // Envelope shapes observed in Cindy's `messages.content`.
+  if (content.kind === 'thinking' || content.kind === 'reasoning') {
+    return [makePart('reasoning', { text: content.text })]
+  }
+  if (content.toolUseId || content.toolName) {
+    if (content.input !== undefined || content.arguments !== undefined) {
+      return [
+        makePart('tool_call', {
+          tool: content.toolName,
+          input: content.input ?? content.arguments,
+          text: content.toolUseId,
+        }),
+      ]
+    }
+    return [
+      makePart('tool_result', {
+        tool: content.toolName,
+        text: stringifyContent(content.content ?? content.output ?? content.text),
+        error: Boolean(content.isError || content.is_error),
+      }),
+    ]
+  }
+  if (typeof content.text === 'string') {
+    return partsFromContent(content.text, role)
+  }
+  if (content.questions || content.answers) {
+    return [makePart('meta', { text: stringifyContent(content) })]
+  }
+  if (content.handoff) {
+    return [makePart('meta', { text: truncate(content.handoff, 4000) })]
+  }
+  return partsFromContent(content, role)
+}
+
+/** Apply a manifest's `map` block to a row, producing a Session. */
+function mapRow(row, map, manifest) {
+  if (!map) return null
+  const session = {}
+  for (const [field, source] of Object.entries(map)) {
+    const value = readMapping(row, source)
+    if (value === undefined || value === null) continue
+    switch (field) {
+      case 'contextUsed':
+      case 'contextLimit':
+      case 'tokensTotal':
+      case 'updatedAt':
+      case 'createdAt':
+        session[field] = toEpoch(value)
+        break
+      case 'cost':
+        session.cost = Number(value)
+        break
+      default:
+        session[field] = typeof value === 'string' ? value : value
+    }
+  }
+  if (!session.id) return null
+  if (session.model && typeof session.model === 'string') {
+    // OpenCode stores model as a JSON blob; keep just the id.
+    const trimmed = session.model.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        session.model = parsed.id || trimmed
+      } catch {
+        /* keep raw */
+      }
+    }
+  }
+  if (session.harness === undefined) session.harness = manifest.id
+  session.raw = row
+  return session
+}
+
+/**
+ * A mapping source is either a column name, a dotted path into the row
+ * (`message.usage.input_tokens`), or a literal array (`["$", "agent_kind"]`
+ * meaning "the row's own agent_kind column").
+ */
+function readMapping(row, source) {
+  if (Array.isArray(source)) {
+    let cursor = row
+    for (const key of source) {
+      if (cursor === null || cursor === undefined) return undefined
+      cursor = cursor[key]
+    }
+    return cursor
+  }
+  if (typeof source !== 'string') return undefined
+  if (source.startsWith('literal:')) return source.slice('literal:'.length)
+  return pick(row, source)
+}
+
+/** Dotted path lookup, tolerant of missing intermediate objects. */
+export function pick(obj, dotted) {
+  if (!dotted || obj === null || obj === undefined) return undefined
+  let cursor = obj
+  for (const key of String(dotted).split('.')) {
+    if (cursor === null || cursor === undefined) return undefined
+    cursor = cursor[key]
+  }
+  return cursor
+}
+
+/** Coerce a timestamp of unknown unit into epoch milliseconds. */
+export function toEpoch(value) {
+  if (value === null || value === undefined || value === '') return undefined
+  if (typeof value === 'number') {
+    if (value > 1e15) return Math.round(value / 1000) // microseconds
+    if (value > 1e12) return value // milliseconds
+    if (value > 1e9) return value * 1000 // seconds
+    return value
+  }
+  const parsed = Date.parse(String(value))
+  return Number.isNaN(parsed) ? undefined : parsed
+}
+
+/** Substitute :name style params in a SQL string for diagnostics. */
+export function describeSql(sql, params) {
+  return sql.replace(PLACEHOLDER, (whole, name) => String(params[name] ?? whole))
+}

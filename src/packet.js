@@ -1,0 +1,413 @@
+// Handoff packet builder.
+//
+// A packet is the portable unit of context transfer. Session ids are not
+// shared between harnesses and never will be, so what travels is a Markdown
+// document: goal, settled decisions, current state, file changes, and the
+// unfinished next step, plus the last few turns verbatim as a check.
+//
+// Summarization is optional. The deterministic skeleton (git state, recent
+// turns, tool inventory) is always produced and is the fallback when no
+// summarizer is configured or every provider fails. That matters because the
+// main reason to hand off is that the source harness has no credit left.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { compactJson, renderTurn, truncate } from './schema.js'
+import { redactDeep, hitCount } from './redact.js'
+
+const run = promisify(execFile)
+
+const SUMMARY_SYSTEM = `You compress one coding-agent session into a handoff document for a DIFFERENT agent that will continue the work in a fresh session with zero context.
+Rules:
+- Write in the same language the user used in the session.
+- State only facts that appear in the transcript. Never invent. If something is uncertain, write "未确认" (unconfirmed).
+- Be concrete: file paths, commands, versions, error text.
+- Do not write a preamble, a greeting, or a closing remark. Output only the requested sections.
+- Do not include secrets, API keys, or tokens. If a secret appears, write "[已隐去]".
+
+Output exactly these sections, in this order, as Markdown:
+
+## 目标
+One or two sentences: what the user is ultimately trying to achieve.
+
+## 已定决策
+Bullets. Choices already made and agreed, with the reason when the transcript gives one.
+
+## 当前状态
+What exists right now: what is built, what is running, what is verified. Mention the last thing that happened.
+
+## 未完成
+Numbered list, most important first. Each item is a concrete next action. The first item should be the immediate next step.
+
+## 注意事项
+Bullets. Traps, failed approaches already tried, and constraints the next agent must respect. Write "无" if there are none.`
+
+export { SUMMARY_SYSTEM }
+
+/**
+ * Build a handoff packet.
+ *
+ * @param {object} options
+ * @param {object} options.session Normalized session.
+ * @param {object[]} options.turns Transcript, newest last.
+ * @param {object} options.config Relay config.
+ * @param {object} [options.summarizer] Optional summarizer; see summarizer.js.
+ * @param {string} [options.target] Target harness id, for the front matter.
+ * @returns {Promise<object>} { markdown, file, summary, fallback, errors }
+ */
+export async function buildPacket({ session, turns, config, summarizer, target }) {
+  const errors = []
+
+  // Redact first, before anything reads a turn. Everything downstream - turn
+  // selection, the transcript sent to the summarizer, the quoted excerpt - is
+  // then derived from clean data, so no later step can leak a secret by
+  // reading the raw turns. Doing it here rather than at each use site is what
+  // makes "no credential reaches the packet" a property of the code.
+  const redactionHits = []
+  const safeTurns = turns.map((turn) => ({
+    ...turn,
+    error: turn.error ? redactDeep(turn.error, redactionHits) : turn.error,
+    parts: turn.parts.map((part) => ({
+      ...part,
+      text: part.text ? redactDeep(part.text, redactionHits) : part.text,
+      input: part.input ? redactDeep(part.input, redactionHits) : part.input,
+    })),
+  }))
+
+  const recentCount = config.packet?.recentTurns ?? 6
+  // Pick turns by information value, not position: the last N turns of a
+  // session are often nothing but tool output, which tells the next agent
+  // almost nothing about what to do.
+  const recent = pickInformativeTurns(safeTurns, recentCount)
+
+  const cwdMissing = Boolean(session.cwd) && !fs.existsSync(session.cwd)
+  const git = cwdMissing ? null : await gitState(session.cwd)
+  const tools = toolInventory(safeTurns)
+  const transcript = renderTranscript(safeTurns, config.summarizer?.maxTranscriptChars ?? 60000)
+
+  let summary = null
+  let fallback = false
+  if (summarizer && transcript) {
+    const result = await summarizer.summarize(transcript, { session })
+    if (result.ok) summary = result.text
+    else {
+      fallback = true
+      errors.push(result.error)
+    }
+  } else {
+    fallback = true
+    if (!summarizer) errors.push('no summarizer configured')
+  }
+
+  // The model can restate a secret it was shown, and it is not asked to keep
+  // them out, so its output is redacted too.
+  if (summary) summary = redactDeep(summary, redactionHits)
+
+  const markdown = renderPacket({ session, target, summary, recent, allTurns: safeTurns, git, tools, fallback, cwdMissing })
+  const file = writePacket(session, config, markdown)
+  return {
+    markdown,
+    file,
+    summary,
+    fallback,
+    errors,
+    relocated: resolvePacketDir(session, config).relocated,
+    redactions: hitCount(redactionHits),
+    redactedKinds: [...new Set(redactionHits.map((h) => h.name))],
+  }
+}
+
+/**
+ * Choose the turns worth quoting verbatim.
+ *
+ * A turn that is nothing but tool calls and results carries no intent, and
+ * tool output is usually large. So we score turns and keep the best ones,
+ * newest first among equals, then return them in chronological order.
+ *
+ * This is a heuristic. Its job is to avoid filling the packet with install
+ * logs when the useful exchange happened twenty turns earlier.
+ */
+export function pickInformativeTurns(turns, count) {
+  if (turns.length <= count) return turns
+
+  const scored = turns.map((turn, index) => ({ turn, index, score: scoreTurn(turn) }))
+  const best = scored
+    .slice()
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .slice(0, count)
+  return best.sort((a, b) => a.index - b.index).map((entry) => entry.turn)
+}
+
+function scoreTurn(turn) {
+  let score = 0
+  let prose = 0
+  let toolChars = 0
+
+  for (const part of turn.parts) {
+    const text = part.text || ''
+    if (part.kind === 'user') score += 8 + Math.min(text.length, 2000) / 200
+    else if (part.kind === 'assistant') {
+      score += 4
+      prose += text.length
+    } else if (part.kind === 'reasoning') {
+      prose += text.length
+      score += 1
+    } else if (part.kind === 'tool_result') {
+      toolChars += text.length
+    } else if (part.kind === 'tool_call') {
+      score += 0.5
+    }
+  }
+
+  // Prose carries decisions; raw tool output is what we are trying to avoid.
+  score += Math.min(prose, 3000) / 300
+  if (toolChars > 0 && prose === 0) score -= Math.min(toolChars, 20000) / 2000
+  // A failed tool call is worth knowing about.
+  if (turn.parts.some((part) => part.kind === 'tool_result' && part.error)) score += 2
+  if (typeof turn.error === 'string' && turn.error !== '') score += 3
+
+  return score
+}
+
+/* ------------------------------------------------------------- git facts */
+
+async function gitState(cwd) {
+  if (!cwd) return null
+  const opts = { cwd, timeout: 8000, maxBuffer: 4 * 1024 * 1024 }
+  const inside = await git(['rev-parse', '--is-inside-work-tree'], opts)
+  if (!inside) return null
+
+  const state = { branch: null, status: [], diffStat: null, recentCommits: [] }
+  state.branch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], opts)
+  const status = await git(['status', '--porcelain'], opts)
+  state.status = status ? status.split('\n').slice(0, 40) : []
+  state.diffStat = await git(['diff', 'HEAD', '--stat'], opts)
+  state.recentCommits = (await git(['log', '-5', '--oneline'], opts))?.split('\n') ?? []
+  return state
+}
+
+async function git(args, opts) {
+  try {
+    const { stdout } = await run('git', args, opts)
+    return stdout.trim()
+  } catch {
+    return null
+  }
+}
+
+/* ---------------------------------------------------------- tool summary */
+
+function toolInventory(turns) {
+  const counts = new Map()
+  const failed = []
+  for (const turn of turns) {
+    for (const part of turn.parts) {
+      if (part.kind === 'tool_call' && part.tool) {
+        counts.set(part.tool, (counts.get(part.tool) || 0) + 1)
+      }
+      if (part.kind === 'tool_result' && part.error) {
+        failed.push(truncate(part.text || '', 200))
+      }
+    }
+  }
+  return {
+    counts: [...counts.entries()].sort((a, b) => b[1] - a[1]),
+    recentFailures: failed.slice(-3),
+  }
+}
+
+/* ------------------------------------------------------------ transcript */
+
+function renderTranscript(turns, maxChars) {
+  const lines = []
+  for (const turn of turns) {
+    const body = renderTurn(turn)
+    if (!body) continue
+    const at = turn.at ? new Date(turn.at).toISOString() : ''
+    lines.push(`\n### ${turn.role}${at ? ` @ ${at}` : ''}\n${body}`)
+  }
+  const full = lines.join('\n')
+  if (full.length <= maxChars) return full
+
+  // Keep the head (goal, early decisions) and the tail (current state). The
+  // middle is the least informative part of a long session.
+  const headChars = Math.floor(maxChars * 0.35)
+  const tailChars = maxChars - headChars
+  return [
+    full.slice(0, headChars),
+    `\n\n… [中间 ${full.length - maxChars} 字符已省略] …\n\n`,
+    full.slice(-tailChars),
+  ].join('')
+}
+
+/* --------------------------------------------------------------- render */
+
+function renderPacket({ session, target, summary, recent, allTurns, git, tools, fallback, cwdMissing }) {
+  const now = new Date().toISOString()
+  const front = [
+    '---',
+    `source: ${session.harness}${session.engine ? `/${session.engine}` : ''}`,
+    `source_session: ${session.id}`,
+    `target: ${target || 'unspecified'}`,
+    `cwd: ${session.cwd || ''}`,
+    `model: ${session.model || ''}`,
+    `created: ${now}`,
+  ]
+  if (session.contextUsed) {
+    front.push(
+      `context_at_handoff: ${session.contextUsed}${session.contextLimit ? ` / ${session.contextLimit}` : ''}`,
+    )
+  }
+  if (session.cost) front.push(`cost_at_handoff: ${session.cost}`)
+  front.push('---')
+
+  const body = [front.join('\n'), '', `# 交接：${session.title || session.id}`, '']
+
+  if (summary) {
+    body.push(summary.trim(), '')
+  } else {
+    body.push(
+      '> 未生成 LLM 摘要。以下为确定性内容（代码状态、最近对话、工具记录）。',
+      '',
+      '## 目标',
+      // The goal is stated at the start of a session, not in its last turns.
+      firstUserGoal(allTurns) || '未确认',
+      '',
+    )
+  }
+
+  if (cwdMissing) {
+    // The most important thing the next agent can know: there is no code here.
+    body.push(
+      '## ⚠ 工作目录已不存在',
+      '',
+      `源会话的工作目录 \`${session.cwd}\` 当前不存在（已被删除或移动）。`,
+      '之前产生的代码改动**可能已丢失**。接手前请先与用户确认代码位置，',
+      '不要假设之前生成的文件还在。',
+      '',
+    )
+  }
+
+  if (git) {
+    body.push('## 代码状态', '')
+    if (git.branch) body.push(`- 分支：\`${git.branch}\``)
+    if (git.recentCommits.length > 0) {
+      body.push('- 最近提交：')
+      for (const commit of git.recentCommits) body.push(`  - \`${commit}\``)
+    }
+    if (git.status.length > 0) {
+      body.push('- 未提交改动：')
+      for (const line of git.status) body.push(`  - \`${line.trim()}\``)
+    } else {
+      body.push('- 工作区干净')
+    }
+    if (git.diffStat) body.push('', '```', git.diffStat, '```')
+    body.push('')
+  }
+
+  if (tools.counts.length > 0) {
+    body.push(
+      '## 工具使用',
+      '',
+      tools.counts.map(([name, count]) => `${name}×${count}`).join(' · '),
+      '',
+    )
+  }
+  if (tools.recentFailures.length > 0) {
+    body.push('### 最近的失败调用', '')
+    for (const failure of tools.recentFailures) body.push('```', failure, '```', '')
+  }
+
+  body.push(`## 关键 ${recent.length} 轮原文`, '')
+  body.push('> 按信息量挑选，非机械取最后几轮。工具输出与思考过程已截断。', '')
+  for (const turn of recent) {
+    const text = renderTurnCompact(turn)
+    if (!text) continue
+    body.push(`**${turn.role}**`, '', '```', text, '```', '')
+  }
+
+  return body.join('\n')
+}
+
+/**
+ * Render a turn for verbatim quoting, with the bulky parts capped.
+ *
+ * Reasoning is useful (it holds the decisions) but can run to thousands of
+ * characters per turn; tool output is mostly noise. Capping both keeps the
+ * quoted excerpt from swamping the rest of the packet.
+ */
+function renderTurnCompact(turn, { proseLimit = 1200, toolLimit = 500 } = {}) {
+  const lines = []
+  for (const part of turn.parts) {
+    switch (part.kind) {
+      case 'user':
+      case 'assistant':
+        lines.push(truncate(part.text || '', proseLimit))
+        break
+      case 'reasoning':
+        lines.push(`[thinking] ${truncate(part.text || '', proseLimit)}`)
+        break
+      case 'tool_call':
+        lines.push(`[tool ${part.tool || '?'}] ${compactJson(part.input, toolLimit)}`)
+        break
+      case 'tool_result':
+        lines.push(`[result${part.error ? ' error' : ''}] ${truncate(part.text || '', toolLimit)}`)
+        break
+      case 'patch':
+        lines.push(`[patch] ${truncate(part.text || '', toolLimit)}`)
+        break
+      default:
+        break
+    }
+  }
+  return lines.filter(Boolean).join('\n')
+}
+
+function firstUserGoal(turns) {
+  for (const turn of turns) {
+    if (turn.role !== 'user') continue
+    const text = turn.parts.find((part) => part.kind === 'user')?.text
+    if (text) return truncate(text.replace(/\s+/g, ' ').trim(), 400)
+  }
+  return null
+}
+
+/* ---------------------------------------------------------------- write */
+
+/**
+ * Where a packet is written, and whether that place is the project's.
+ *
+ * When the source session's working directory no longer exists we cannot
+ * write the packet where the next agent will look for it. Falling back to
+ * process.cwd() silently is worse than useless: the file is written somewhere
+ * the target agent has no reason to read. So the fallback is reported.
+ */
+export function resolvePacketDir(session, config) {
+  const dir = config.packet?.dir || '.relay/handoffs'
+  // An absolute path does not mean "inside the project": if the source cwd is
+  // gone, nothing we write is in the place the next agent will look.
+  const cwdOk = Boolean(session.cwd) && fs.existsSync(session.cwd)
+  if (path.isAbsolute(dir)) return { dir, inProject: cwdOk, relocated: !cwdOk, reason: cwdOk ? null : `源会话工作目录 ${session.cwd || '(无)'} 不存在` }
+  if (cwdOk) return { dir: path.join(session.cwd, dir), inProject: true, relocated: false, reason: null }
+  return {
+    dir: path.join(process.cwd(), dir),
+    inProject: false,
+    relocated: true,
+    reason: session.cwd
+      ? `源会话工作目录 ${session.cwd} 不存在，交接包只能写在 ${process.cwd()}`
+      : `源会话没有工作目录，交接包只能写在 ${process.cwd()}`,
+  }
+}
+
+function writePacket(session, config, markdown) {
+  const { dir: target } = resolvePacketDir(session, config)
+  fs.mkdirSync(target, { recursive: true })
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const safeId = String(session.id).replace(/[^\w.-]/g, '_').slice(0, 40)
+  const file = path.join(target, `${stamp}_${session.harness}_${safeId}.md`)
+  fs.writeFileSync(file, markdown, 'utf8')
+  return file
+}
