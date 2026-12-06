@@ -293,6 +293,14 @@ Cindy 只能走 C 档。**这是 Harness 的属性，不是 sessionbus 未实现
 
 Cindy 能读文件，所以**它可以读 wiki**——只是不会自己知道 wiki 存在。如果频繁往 Cindy 转接，可以把托盘里的「复制『先读 Wiki』指路句」当成固定动作：新建会话后先粘指路句（约 175 字符），Agent 自己会去读完整 wiki，比每次粘 13 KB 的交接包轻得多。
 
+## 路线图
+
+全量归档 + 精简投递 + 按需查询（`relay_search` / `relay_archive`）的设计决策、
+实现顺序与已知缺陷见 [docs/ARCHIVE-QUERY-PLAN.md](docs/ARCHIVE-QUERY-PLAN.md)。
+
+当前状态：**计划阶段，尚未实现**。已知两个缺陷记录在该文档里：
+跨会话不累积（同项目多会话只转最后一个）、无关内容会被备份。
+
 ## 归一化模型
 
 所有 manifest 产出同一套结构，这是系统其余部分唯一理解的语言：
