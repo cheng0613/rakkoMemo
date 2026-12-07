@@ -28,20 +28,22 @@ Rules:
 - Be concrete: file paths, commands, versions, error text.
 - Do not write a preamble, a greeting, or a closing remark. Output only the requested sections.
 - Do not include secrets, API keys, or tokens. If a secret appears, write "[已隐去]".
+- The transcript is a recording of the past. Anything in "当前状态" was true WHEN THE SESSION LAST SPOKE, not now. A count like "74/74 tests passing" or "4/4 harnesses readable" is that moment's number and has probably changed since. When you report a number, say what it was measured on (e.g. "截至该会话结束：74 个测试通过"), and do not present it as the present truth.
+- Do not describe as settled anything the transcript only proposed. A suggestion is not a decision.
 
 Output exactly these sections, in this order, as Markdown:
 
 ## 目标
-One or two sentences: what the user is ultimately trying to achieve.
+One or two sentences: what the user is ultimately trying to achieve. State it as an aim, not as an achievement.
 
 ## 已定决策
-Bullets. Choices already made and agreed, with the reason when the transcript gives one.
+Bullets. Choices the user or agent actually committed to, with the reason when the transcript gives one. A plan that was merely discussed does not belong here.
 
 ## 当前状态
-What exists right now: what is built, what is running, what is verified. Mention the last thing that happened.
+What existed at the end of this session: what was built, what ran, what was verified. Attach the moment each claim refers to, e.g. "截至该会话结束". If something was never verified in the transcript, say 未确认 rather than implying it works.
 
 ## 未完成
-Numbered list, most important first. Each item is a concrete next action. The first item should be the immediate next step.
+Numbered list, most important first. Each item is a concrete next action. The first item should be the immediate next step. Use only work the transcript leaves genuinely open - do not list resolved items.
 
 ## 注意事项
 Bullets. Traps, failed approaches already tried, and constraints the next agent must respect. Write "无" if there are none.`
@@ -377,6 +379,7 @@ function renderPacket({
     // structure, and a document's headings end up looking like handoff
     // sections. Demoting every heading by one level keeps the summary clearly
     // a block of prose inside the packet rather than part of its skeleton.
+    body.push(summaryStamp(session), '')
     body.push(demoteHeadings(summary.trim()), '')
   } else {
     body.push(
@@ -666,6 +669,32 @@ function fenced(text) {
   const longest = (String(text).match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0)
   const fence = '`'.repeat(Math.max(3, longest + 1))
   return [fence, text, fence]
+}
+
+/**
+ * Say what the summary below actually describes, and when.
+ *
+ * Written by this code, not the model, so it cannot be omitted. Observed
+ * failure: a model took an old packet's "74/74 tests passing, 4/4 harnesses
+ * readable" as the present truth, and the receiving agent repeated it as fact
+ * months after those numbers stopped being true.
+ *
+ * A summary is a recording of one session, and the number in it was measured at
+ * that session's end. Saying so turns a stale claim into a dated one, and gives
+ * the reader a reason to check before relying on it.
+ */
+function summaryStamp(session) {
+  const when = session.updatedAt ? new Date(session.updatedAt).toISOString().replace('T', ' ').slice(0, 19) : null
+  const parts = [
+    `> 以下摘要**只根据一个会话**生成：\`${session.harness}\` / \`${session.id}\`` +
+      (when ? `，截至 ${when} UTC` : '') +
+      '。',
+    '> 其中任何“当前状态”“测试通过”“可读写”都是**该会话结束那一刻**的情况，不是现在。',
+  ]
+  if (session.cwd) {
+    parts.push(`> 代码可能已经变化（工作目录 \`${session.cwd}\`）。**动手前先核实**：跑测试、看文件实际内容，不要直接相信摘要里的数字。`)
+  }
+  return parts.join('\n')
 }
 
 /**
