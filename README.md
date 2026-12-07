@@ -86,7 +86,7 @@ node bin/sessionbus.js doctor            # 哪些 Harness 可读
 node bin/sessionbus.js scan              # 列出本机所有会话 + 正在运行的客户端
 node bin/sessionbus.js clients           # 只看客户端：端口、版本、HTTP 状态
 node bin/sessionbus.js serve             # 面板 + JSON API（默认 4317）
-node --test test/                        # 243 个测试
+node --test test/                        # 263 个测试
 
 # 桌面壳（托盘常驻 + 全局热键）
 npm run desktop

@@ -14,7 +14,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { compactJson, renderTurn, truncate } from './schema.js'
+import { compactJson, formatBytes, renderTurn, truncate } from './schema.js'
 import { redactDeep, hitCount } from './redact.js'
 
 const run = promisify(execFile)
@@ -85,6 +85,7 @@ export async function buildPacket({ session, turns, config, summarizer, target }
   const cwdMissing = Boolean(session.cwd) && !fs.existsSync(session.cwd)
   const git = cwdMissing ? null : await gitState(session.cwd)
   const tools = toolInventory(safeTurns)
+  const attachments = attachmentInventory(safeTurns)
   const transcript = renderTranscript(safeTurns, config.summarizer?.maxTranscriptChars ?? 60000)
 
   let summary = null
@@ -105,7 +106,18 @@ export async function buildPacket({ session, turns, config, summarizer, target }
   // them out, so its output is redacted too.
   if (summary) summary = redactDeep(summary, redactionHits)
 
-  const markdown = renderPacket({ session, target, summary, recent, allTurns: safeTurns, git, tools, fallback, cwdMissing })
+  const markdown = renderPacket({
+    session,
+    target,
+    summary,
+    recent,
+    allTurns: safeTurns,
+    git,
+    tools,
+    attachments,
+    fallback,
+    cwdMissing,
+  })
   const file = writePacket(session, config, markdown)
   return {
     markdown,
@@ -113,6 +125,7 @@ export async function buildPacket({ session, turns, config, summarizer, target }
     summary,
     fallback,
     errors,
+    attachments: attachments.length,
     relocated: resolvePacketDir(session, config).relocated,
     redactions: hitCount(redactionHits),
     redactedKinds: [...new Set(redactionHits.map((h) => h.name))],
@@ -199,6 +212,75 @@ async function git(args, opts) {
 
 /* ---------------------------------------------------------- tool summary */
 
+/**
+ * Where each uploaded file stands, grouped by whether it can still be read.
+ *
+ * The packet used to say nothing at all about attachments, so an agent taking
+ * over had no idea the previous session had been given documents and images.
+ * That is the worst possible omission: the material existed and was invisible.
+ *
+ * A path is not treated as durable. The file may have been moved or deleted
+ * since, so this reports whether it exists *now* rather than implying it will.
+ */
+function attachmentInventory(turns) {
+  const items = []
+  const seen = new Set()
+  for (const turn of turns) {
+    for (const part of turn.parts) {
+      if (part.kind !== 'attachment' || !part.attachment) continue
+      const att = part.attachment
+      const key = `${att.name}|${att.path || att.url || att.sha256 || ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      let exists = null
+      if (att.path) {
+        try {
+          exists = fs.statSync(att.path).isFile()
+        } catch {
+          exists = false
+        }
+      }
+      items.push({
+        name: att.name || '(unnamed)',
+        mime: att.mime || null,
+        source: att.source || 'unknown',
+        path: att.path || null,
+        size: att.size ?? null,
+        archived: Boolean(att.blob || att.data || att.text),
+        exists,
+        // A harness that only stores a content hash gives a name no human can
+        // read. Falling back to "image #3" keeps the list usable; the hash is
+        // still recorded in the archive for anyone who needs it.
+        unnamed: !att.name || /^[0-9a-f]{32,}\.\w+$/.test(att.name),
+      })
+    }
+  }
+  return items
+    .map((item, index) => ({ ...item, number: index + 1 }))
+}
+
+/**
+ * Describe how durable an attachment is, in one phrase.
+ *
+ * Deliberately blunt about the weak case. A path attachment is only a
+ * reference and may already be gone; saying "referenced" without checking
+ * would let the next agent plan around a file that is not there.
+ */
+function attachmentState(att) {
+  if (att.source === 'path' || (att.path && !att.archived)) {
+    if (att.exists === false) return '路径已失效 — 原文件已不存在，无法读取'
+    return '仅记录路径，未复制到归档 — 文件可能已被修改或删除'
+  }
+  if (att.source === 'blobUrl') {
+    // The archive copies these, but the packet is built from the read path,
+    // which only ever sees a URL. Saying "not archived" would be wrong in the
+    // one case that matters, so say what is actually known.
+    return '存于 Harness blob 库，写归档时复制进归档'
+  }
+  if (att.archived) return '已归档，可完整读取'
+  return '已记录'
+}
+
 function toolInventory(turns) {
   const counts = new Map()
   const failed = []
@@ -244,7 +326,7 @@ function renderTranscript(turns, maxChars) {
 
 /* --------------------------------------------------------------- render */
 
-function renderPacket({ session, target, summary, recent, allTurns, git, tools, fallback, cwdMissing }) {
+function renderPacket({ session, target, summary, recent, allTurns, git, tools, attachments = [], fallback, cwdMissing }) {
   const now = new Date().toISOString()
   const front = [
     '---',
@@ -266,7 +348,12 @@ function renderPacket({ session, target, summary, recent, allTurns, git, tools, 
   const body = [front.join('\n'), '', `# 交接：${session.title || session.id}`, '']
 
   if (summary) {
-    body.push(summary.trim(), '')
+    // The model writes its own `## 目标` / `## 已定决策`, which sit at the same
+    // level as this packet's own sections. Left alone they read as packet
+    // structure, and a document's headings end up looking like handoff
+    // sections. Demoting every heading by one level keeps the summary clearly
+    // a block of prose inside the packet rather than part of its skeleton.
+    body.push(demoteHeadings(summary.trim()), '')
   } else {
     body.push(
       '> 未生成 LLM 摘要。以下为确定性内容（代码状态、最近对话、工具记录）。',
@@ -307,6 +394,29 @@ function renderPacket({ session, target, summary, recent, allTurns, git, tools, 
     body.push('')
   }
 
+  if (attachments.length > 0) {
+    body.push('## 上传的文档与图片', '')
+    body.push(
+      '> 以下文件出现在源会话里。正文没有粘贴进来，它们在归档中，按需查看：',
+      '> `relay_archive(harness=..., session=...)` 返回附件引用，`relay_search` 可搜文件名。',
+      '',
+    )
+    for (const att of attachments) {
+      const bits = []
+      if (att.unnamed) {
+        const kind = att.mime === 'image/png' || att.mime === 'image/jpeg' ? '图片' : '文件'
+        bits.push(`${kind} #${att.number}`)
+        if (att.mime) bits.push(`(${att.mime})`)
+      } else {
+        bits.push(att.name)
+        if (att.mime) bits.push(`(${att.mime})`)
+      }
+      if (att.size) bits.push(formatBytes(att.size))
+      body.push(`- \`${bits.join(' ')}\` — ${attachmentState(att)}`)
+    }
+    body.push('')
+  }
+
   if (tools.counts.length > 0) {
     body.push(
       '## 工具使用',
@@ -325,10 +435,75 @@ function renderPacket({ session, target, summary, recent, allTurns, git, tools, 
   for (const turn of recent) {
     const text = renderTurnCompact(turn)
     if (!text) continue
-    body.push(`**${turn.role}**`, '', '```', text, '```', '')
+    body.push(`**${turn.role}**`, '', ...fenced(text), '')
   }
 
+  body.push(...howToGoDeeper(session))
+
   return body.join('\n')
+}
+
+/**
+ * Point the agent at the archive.
+ *
+ * The tools exist but an agent that has only been handed a packet does not
+ * know that. Without this section the packet pretends to be the whole story,
+ * and the agent either asks the user to repeat things or works from
+ * incomplete context - when the full transcript is sitting on disk.
+ *
+ * The signatures here must match the MCP server exactly. An example that does
+ * not run is worse than no example: the agent follows it, fails, and stops
+ * trying.
+ */
+/**
+ * Push a summary's headings one level down.
+ *
+ * Nothing is dropped and the prose is untouched; only the heading depth
+ * changes, so the result reads as content within a section rather than as new
+ * sections of its own.
+ */
+function demoteHeadings(text) {
+  return String(text)
+    .split('\n')
+    .map((line) => (/^#{1,5}\s/.test(line) ? `#${line}` : line))
+    .join('\n')
+}
+
+function howToGoDeeper(session) {
+  const lines = [
+    '## 如何深入',
+    '',
+    '上面的内容是提炼过的摘要，不是全貌。**完整原始会话已归档，未压缩。按需查询，不要一次性读取。**',
+    '',
+    `本会话已归档：\`${session.harness}\` / \`${session.id}\``,
+    '',
+    '- 找某个决定、某段话的出处：',
+    '  `relay_search(query="关键词", harness="' + session.harness + '")`',
+    '  所有词必须出现在同一轮；按关键词匹配，同义词搜不到，所以搜当时用的词。',
+    '- 看某个具体位置：',
+    '  `relay_archive(harness="' + session.harness + '", session="' + session.id + '", around=12, before=2, after=2)`',
+    '- 不确定有哪些会话已归档：`relay_archive_list()`',
+    '- 读项目级长期结论：`relay_wiki()`',
+    '',
+    '何时该查：接手后如果发现摘要缺了具体的文件名、报错原文、之前的尝试细节，先查归档，不要猜，也不要让用户重述。',
+    '',
+  ]
+  return lines
+}
+
+/**
+ * Wrap text in a code fence long enough to survive its own contents.
+ *
+ * A quoted turn can itself contain ``` (a document the user pasted in, a diff,
+ * a nested example). Closing the fence early lets the rest of that text - its
+ * `##` headings included - escape into the packet's own structure, so a
+ * document's section titles start appearing as sections of the handoff.
+ * One backtick longer than the longest run inside is the standard rule.
+ */
+function fenced(text) {
+  const longest = (String(text).match(/`+/g) || []).reduce((max, run) => Math.max(max, run.length), 0)
+  const fence = '`'.repeat(Math.max(3, longest + 1))
+  return [fence, text, fence]
 }
 
 /**
