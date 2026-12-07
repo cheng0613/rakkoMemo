@@ -42,6 +42,12 @@ export const DEFAULT_CONFIG = {
     codex: { enabled: false, bin: 'codex' },
     file: { enabled: true, clipboard: true },
   },
+  // Used only by `sessionbus verify`: which MCP server the tested agent is
+  // given, and how long each model call may take.
+  verify: {
+    mcpServer: null, // null = apps/mcp/server.mjs next to this install
+    timeoutMs: 240000,
+  },
 }
 
 export function loadConfig(root) {
@@ -57,7 +63,7 @@ export function loadConfig(root) {
       throw new Error(`relay.config.json is not valid JSON: ${err.message}`)
     }
 
-    for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject']) {
+    for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject', 'verify']) {
       if (!user[section] || typeof user[section] !== 'object') continue
       for (const [key, value] of Object.entries(user[section])) {
         if (key.startsWith('$')) continue

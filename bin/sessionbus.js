@@ -2,6 +2,7 @@
 // sessionbus CLI: doctor / scan / serve.
 
 import path from 'node:path'
+import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { loadManifests, probeManifest, readSessions, readTurns } from '../src/manifest.js'
 import { Store } from '../src/store.js'
@@ -9,12 +10,17 @@ import { createServer } from '../src/server.js'
 import { loadConfig, summarizerReady } from '../src/config.js'
 import { buildPacket } from '../src/packet.js'
 import { Summarizer } from '../src/summarizer.js'
-import { inject } from '../src/inject.js'
+import { inject, resolveBin } from '../src/inject.js'
 import { writeWiki, readWiki } from '../src/wiki.js'
-import { writeArchive, archiveSize } from '../src/archive.js'
+import { writeArchive, readArchive, archiveSize } from '../src/archive.js'
 import { discoverClients, correlate } from '../src/clients.js'
 import { contextRatio } from '../src/schema.js'
 import { STATE_LABELS } from '../src/status.js'
+import {
+  chooseProbe,
+  renderTable,
+  runVerify,
+} from '../src/verify.js'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const MANIFEST_DIR = path.join(ROOT, 'manifests')
@@ -33,6 +39,8 @@ if (command === 'doctor') {
   await scan({ json: Boolean(options.json), limit: Number(options.limit ?? 20) })
 } else if (command === 'handoff') {
   await handoff(options)
+} else if (command === 'verify') {
+  await verify(options)
 } else if (command === 'wiki') {
   await wiki(options)
 } else if (command === 'clients') {
@@ -159,6 +167,130 @@ function serve() {
   }
   process.on('SIGINT', shutdown)
   process.on('SIGTERM', shutdown)
+}
+
+/**
+ * Measure whether a handoff preserves access to detail.
+ *
+ *   sessionbus verify --key cindy:4610fe50 --target claude
+ *
+ * Builds the packet, then runs three conditions against the same question:
+ * a fresh session given the packet and relay tools (B), and a fresh session
+ * given nothing (baseline). A is not run: it already holds the answer.
+ *
+ * The question is about a fact chosen from the archive that the summary does
+ * not contain. If B can recover it and the baseline cannot, the packet plus
+ * archive is doing its job. Any other outcome means the design is not working
+ * or the probe was guessable - both worth knowing, neither worth hiding.
+ */
+async function verify(opts) {
+  const key = opts.key
+  if (!key) {
+    console.error('usage: sessionbus verify --key <harness>:<id> [--target claude]')
+    process.exit(1)
+  }
+
+  const store = new Store({ config, manifestDir: MANIFEST_DIR })
+  store.init()
+  const entry = store.byKey.get(key)
+  if (!entry) {
+    console.error(`unknown session: ${key}`)
+    process.exit(1)
+  }
+
+  const { session } = entry
+  const turns = store.turnsFor(key) || []
+  const summarizer = new Summarizer(config)
+
+  console.log(`source   ${session.harness} ${session.id}`)
+  console.log(`turns    ${turns.length}`)
+  console.log('')
+
+  // Step 1: produce the packet exactly as a real handoff would.
+  const packet = await buildPacket({
+    session,
+    turns,
+    config,
+    summarizer: summarizer.available ? summarizer : null,
+    target: opts.target || 'claude',
+    sessions: store.sessions,
+    turnCounts: store.turnCounts(),
+  })
+
+  // Step 2: archive, so the relay tools have something to find. verify reads the
+  // same archive a real handoff would have written.
+  writeArchive({
+    session,
+    turns: store.turnsFor(key, { maxTurns: Infinity }) || turns,
+    config,
+    blobStore: entry.manifest?.messages?.attachments?.blobStore ?? null,
+  })
+  const archive = readArchive(config, { harness: session.harness, id: session.id })
+  if (!archive) {
+    console.error('archive could not be written; verify needs one')
+    process.exit(1)
+  }
+
+  // Step 3: pick a fact the summary is unlikely to contain.
+  const probe = chooseProbe({ archive, summary: packet.summary ?? packet.markdown })
+  if (!probe) {
+    console.error('no usable probe fact found in the archive')
+    process.exit(1)
+  }
+
+  console.log(`probe    ${probe.kind} @ turn ${probe.turn} (${probe.why})`)
+  console.log(`         ${String(probe.text).slice(0, 100)}`)
+  console.log(`packet   ${Buffer.byteLength(packet.markdown)} chars`)
+  console.log('')
+  console.log('running B (packet + relay tools) and baseline (no handoff)...')
+  console.log('')
+
+  const bin = resolveBin(config.inject?.claude?.bin ?? 'claude')
+  if (!bin) {
+    console.error('claude binary not found; configure inject.claude.bin')
+    process.exit(1)
+  }
+
+  const result = await runVerify({
+    archive,
+    packet: packet.markdown,
+    probe,
+    summarizePacket: packet.summary,
+    config,
+    bin,
+    // Run in this install, not the source session's directory. A harness's own
+    // dialogue folder is not a project, and the tool refuses to start outside a
+    // repository - which would look like a transfer failure rather than a
+    // working-directory problem.
+    cwd: ROOT,
+    // --timeout is in seconds, because that is what a person types.
+    timeoutSeconds: Number(opts.timeout ?? 240),
+  })
+
+  if (!result.ok) {
+    console.error(result.reason)
+    process.exit(1)
+  }
+
+  console.log(result.question)
+  console.log('')
+  console.log(renderTable(result.summary))
+  console.log('')
+  console.log(`结论  ${result.summary.verdict.reason}`)
+
+  if (opts.verbose) {
+    for (const [name, run] of [
+      ['B', result.b],
+      ['基线', result.baseline],
+    ]) {
+      console.log('')
+      console.log(`--- ${name} 回答 ---`)
+      console.log(run.answer || '(空)')
+      console.log(`relay 工具: ${run.relay.tools.join(', ') || '未调用'}`)
+    }
+  }
+
+  process.exit(result.summary.verdict.ok ? 0 : 2)
 }
 
 /**

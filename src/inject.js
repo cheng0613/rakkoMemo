@@ -588,7 +588,7 @@ async function copyToClipboard(text) {
 
 /* --------------------------------------------------------------- shared */
 
-function resolveBin(bin) {
+export function resolveBin(bin) {
   if (!bin) return null
   const absolute = path.isAbsolute(bin) ? bin : path.resolve(bin)
   return fs.existsSync(absolute) ? absolute : null

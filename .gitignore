@@ -5,3 +5,8 @@ scratch/
 
 # Holds the summarizer API key. The checked-in template is relay.config.example.json.
 relay.config.json
+
+# Local debugging scratch: ad-hoc dumps and one-off scripts. Never part of the app.
+tmp_*.txt
+*.dump
+.tmp-analysis/
