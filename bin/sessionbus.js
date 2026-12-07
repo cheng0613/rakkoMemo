@@ -201,6 +201,8 @@ async function handoff(opts) {
     config,
     summarizer: summarizer.available && !opts['no-summary'] ? summarizer : null,
     target,
+    sessions: store.sessions,
+    turnCounts: store.turnCounts(),
   })
   console.log(`packet   ${packet.file}`)
   if (packet.fallback && packet.errors.length > 0) {

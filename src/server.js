@@ -107,6 +107,8 @@ async function handoff(store, key, target) {
     config: store.config,
     summarizer: summarizer.available ? summarizer : null,
     target,
+    sessions: store.sessions,
+    turnCounts: store.turnCounts(),
   })
 
   const delivery = await inject({

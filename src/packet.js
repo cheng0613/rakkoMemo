@@ -15,8 +15,9 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { compactJson, formatBytes, renderTurn, truncate } from './schema.js'
-import { redactDeep, hitCount } from './redact.js'
+import { redactDeep, hitCount, isMojibake } from './redact.js'
 import { buildPlans, sortItems, statusLabel, streamStage, tally } from './plans.js'
+import { relatedSessions } from './related.js'
 
 const run = promisify(execFile)
 
@@ -58,7 +59,7 @@ export { SUMMARY_SYSTEM }
  * @param {string} [options.target] Target harness id, for the front matter.
  * @returns {Promise<object>} { markdown, file, summary, fallback, errors }
  */
-export async function buildPacket({ session, turns, config, summarizer, target }) {
+export async function buildPacket({ session, turns, config, summarizer, target, sessions, turnCounts }) {
   const errors = []
 
   // Redact first, before anything reads a turn. Everything downstream - turn
@@ -88,6 +89,11 @@ export async function buildPacket({ session, turns, config, summarizer, target }
   const tools = toolInventory(safeTurns)
   const attachments = attachmentInventory(safeTurns)
   const plans = await buildPlans({ turns: safeTurns, summarizer })
+  // Only spend time on this when the caller supplied a session list; a single
+  // session with nowhere to look should not pretend to have neighbours.
+  const related = Array.isArray(sessions)
+    ? relatedSessions(sessions, session, { turnCounts })
+    : []
   const transcript = renderTranscript(safeTurns, config.summarizer?.maxTranscriptChars ?? 60000)
 
   let summary = null
@@ -118,6 +124,7 @@ export async function buildPacket({ session, turns, config, summarizer, target }
     tools,
     attachments,
     plans,
+    related,
     fallback,
     cwdMissing,
   })
@@ -129,6 +136,7 @@ export async function buildPacket({ session, turns, config, summarizer, target }
     fallback,
     errors,
     attachments: attachments.length,
+    related: related.length,
     relocated: resolvePacketDir(session, config).relocated,
     redactions: hitCount(redactionHits),
     redactedKinds: [...new Set(redactionHits.map((h) => h.name))],
@@ -329,7 +337,20 @@ function renderTranscript(turns, maxChars) {
 
 /* --------------------------------------------------------------- render */
 
-function renderPacket({ session, target, summary, recent, allTurns, git, tools, attachments = [], plans = null, fallback, cwdMissing }) {
+function renderPacket({
+  session,
+  target,
+  summary,
+  recent,
+  allTurns,
+  git,
+  tools,
+  attachments = [],
+  plans = null,
+  related = [],
+  fallback,
+  cwdMissing,
+}) {
   const now = new Date().toISOString()
   const front = [
     '---',
@@ -445,7 +466,7 @@ function renderPacket({ session, target, summary, recent, allTurns, git, tools, 
     body.push(`**${turn.role}**`, '', ...fenced(text), '')
   }
 
-  body.push(...howToGoDeeper(session))
+  body.push(...howToGoDeeper(session, related))
 
   return body.join('\n')
 }
@@ -537,7 +558,7 @@ function demoteHeadings(text) {
     .join('\n')
 }
 
-function howToGoDeeper(session) {
+function howToGoDeeper(session, related = []) {
   const lines = [
     '## 如何深入',
     '',
@@ -556,7 +577,80 @@ function howToGoDeeper(session) {
     '何时该查：接手后如果发现摘要缺了具体的文件名、报错原文、之前的尝试细节，先查归档，不要猜，也不要让用户重述。',
     '',
   ]
+
+  if (related.length > 0) {
+    lines.push(...renderRelated(session, related))
+  }
+
   return lines
+}
+
+/**
+ * Other sessions on the same working directory.
+ *
+ * A project is usually spread over several sessions, and this handoff read
+ * exactly one. Without this section the packet presents one conversation as the
+ * project's whole history, and a plan that lives in another session looks like
+ * it does not exist.
+ *
+ * The list is filtered (see related.js): test probes and relay stubs are gone,
+ * because listing them would bury the few that matter and cost the agent real
+ * context to dismiss.
+ */
+function renderRelated(session, related) {
+  const lines = [
+    '## 相关会话（同一项目）',
+    '',
+    `本交接只读了一个会话。工作目录 \`${session.cwd}\` 下还有以下会话，` +
+      '**其他规划可能在其中**。按需查询，不要全部读完：',
+    '',
+  ]
+
+  for (const item of related) {
+    const bits = []
+    if (typeof item.turns === 'number') bits.push(`${item.turns} 轮`)
+    if (item.updatedAt) bits.push(new Date(item.updatedAt).toISOString().slice(0, 10))
+    const meta = bits.filter(Boolean).join(' · ')
+    lines.push(`- \`${item.harness}:${item.id}\`${meta ? `（${meta}）` : ''}`)
+    const title = cleanRelatedTitle(item.title)
+    if (title) lines.push(`  ${title}`)
+  }
+
+  lines.push(
+    '',
+    '在其中查找另一条规划的进展：',
+    '```',
+    'relay_search(query="规划名 或 关键决定")        # 不限定 harness，跨所有归档搜索',
+    'relay_archive(harness="<上面列出的>", session="<上面列出的>", around=<turn 号>)',
+    '```',
+    '先 `relay_search` 定位再 `relay_archive` 读那一段，不要整份读过。',
+    '',
+  )
+
+  return lines
+}
+
+/**
+ * Trim a session title down to something worth reading.
+ *
+ * Titles are often the session's first line, already cut by `truncate()` and
+ * carrying its "… (+318 chars)" tail. Repeated here, that tail is pure noise:
+ * it tells the agent nothing and looks like part of the name. A title that is
+ * only a mangled packet or a placeholder is dropped rather than shown.
+ */
+function cleanRelatedTitle(title) {
+  if (typeof title !== 'string') return null
+  let text = title
+    .replace(/\s*(?:\.\.\.|…)\s*\(\+?\d+ chars\)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!text) return null
+  // A title that starts the packet's own front matter is a previous handoff,
+  // not a name for the work.
+  if (/^---\s*source:/.test(text)) return '[交接包内容，无标题]'
+  // Plain cut, not `truncate`: that helper appends its own "(+N chars)" tail,
+  // which is exactly the noise being removed here.
+  return text.length > 80 ? `${text.slice(0, 80)}…` : text
 }
 
 /**
@@ -581,9 +675,30 @@ function fenced(text) {
  * characters per turn; tool output is mostly noise. Capping both keeps the
  * quoted excerpt from swamping the rest of the packet.
  */
+/**
+ * Should this part be quoted verbatim?
+ *
+ * Mojibake is excluded. A session that was handed a packet with badly decoded
+ * text will quote that text back, and copying it into the next packet spreads
+ * the garbage forward and adds headings no one can read. Converting it back
+ * needs a GBK encoder Node does not ship, so the honest move is to leave it
+ * out rather than display something meaningless.
+ */
+function quotablePart(part) {
+  const text = part.text || ''
+  if (text && isMojibake(text)) return false
+  return true
+}
+
 function renderTurnCompact(turn, { proseLimit = 1200, toolLimit = 500 } = {}) {
   const lines = []
   for (const part of turn.parts) {
+    if (!quotablePart(part)) {
+      // Say that something was omitted, so the packet does not silently claim
+      // to be quoting the whole turn.
+      lines.push('[内容为乱码，已略去]')
+      continue
+    }
     switch (part.kind) {
       case 'user':
       case 'assistant':

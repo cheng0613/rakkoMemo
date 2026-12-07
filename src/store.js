@@ -184,6 +184,23 @@ export class Store {
     return signals
   }
 
+  /**
+   * Turn counts for every known session.
+   *
+   * Used to judge which other sessions on the same project are substantial
+   * enough to mention. Reading a bounded transcript for each is cheap and the
+   * cache already handles repeats, so this does not need its own storage.
+   */
+  turnCounts() {
+    // Bounded by design: the count only has to answer "substantial or not",
+    // and the largest bounded value is well above any threshold used.
+    const counts = new Map()
+    for (const key of this.byKey.keys()) {
+      counts.set(key, (this.turnsFor(key) || []).length)
+    }
+    return counts
+  }
+
   /** Full transcript for one session, cached until the next refresh. */
   turnsFor(key, { maxTurns = 400 } = {}) {
     const entry = this.byKey.get(key)
