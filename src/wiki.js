@@ -59,9 +59,11 @@ export function projectSlug(cwd) {
  * being readable, and the agent that needs raw history can read the archived
  * session file. What goes in is what the next agent needs to continue work.
  */
-export function renderProjectPage({ session, turns, summary, packet }) {
+export function renderProjectPage({ session, turns, summary, packet, previous }) {
   const body = []
   const slug = projectSlug(session.cwd)
+  const priorText = previous ?? ''
+  const priorDecisions = readSection(priorText, '已定决策')
 
   body.push('---')
   body.push(`project: ${session.cwd || 'unknown'}`)
@@ -69,6 +71,15 @@ export function renderProjectPage({ session, turns, summary, packet }) {
   body.push(`updated: ${new Date().toISOString()}`)
   body.push(`source_harness: ${session.harness}`)
   body.push(`source_session: ${session.id}`)
+  if (priorText) {
+    // The page outlives its writer, so record who else is in it. Without this an
+    // accumulated page looks like the work of one session.
+    const others = [...String(priorText).matchAll(/source_session:\s*(\S+)/g)]
+      .map((m) => m[1])
+      .filter((id) => id !== session.id)
+    for (const id of new Set(others)) body.push(`earlier_session: ${id}`)
+    body.push(`sessions_merged: ${countSessions(priorText, session.id)}`)
+  }
   if (session.title) body.push(`title: ${JSON.stringify(session.title)}`)
   body.push('---', '')
 
@@ -78,6 +89,12 @@ export function renderProjectPage({ session, turns, summary, packet }) {
   // stale page is indistinguishable from a current one and every new agent is
   // misled by it.
   body.push('> 本页由 sessionbus 从会话自动生成。内容可能已过期，动手前请核对代码现状。', '')
+  if (priorText) {
+    body.push(
+      `> 摘要与未完成以最近的会话为准；「已定决策」跨会话累积，本页共合并 ${countSessions(priorText, session.id)} 个会话。`,
+      '',
+    )
+  }
 
   if (session.cwd && !fs.existsSync(session.cwd)) {
     body.push('## ⚠ 工作目录已不存在', '')
@@ -89,7 +106,7 @@ export function renderProjectPage({ session, turns, summary, packet }) {
   } else {
     body.push('## 目标', '', firstUserGoal(turns) || '（未识别）', '')
   }
-  const decisions = extractDecisions(turns)
+  const decisions = mergeDecisions(priorDecisions, extractDecisions(turns))
   if (decisions.length) {
     body.push('## 已定决策', '')
     for (const d of decisions) body.push(`- ${d}`)
@@ -119,6 +136,57 @@ export function renderProjectPage({ session, turns, summary, packet }) {
   }
 
   return body.join('\n')
+}
+
+/**
+ * Merge decisions from a new session into the ones already on the page.
+ *
+ * Accumulation is the point. A project built across many sessions kept
+ * forgetting: every handoff overwrote the whole page, so a decision made three
+ * sessions ago vanished the moment another session touched the same directory.
+ *
+ * Incoming entries go first because they are the most recent statement, and a
+ * later wording of the same decision replaces the earlier one. Deduplication
+ * ignores whitespace and punctuation, so a comma difference does not create two
+ * entries for one decision.
+ */
+function mergeDecisions(prior, incoming) {
+  const seen = new Map()
+  for (const item of [...(incoming ?? []), ...(prior ?? [])]) {
+    const text = String(item ?? '').trim()
+    if (!text) continue
+    const key = text.toLowerCase().replace(/[\s。，,.、；;：:]+/g, '')
+    if (!key || seen.has(key)) continue
+    seen.set(key, text)
+  }
+  return [...seen.values()]
+}
+
+/** Pull the bullets of one `## title` section out of an existing page. */
+function readSection(markdown, title) {
+  const lines = String(markdown ?? '').split('\n')
+  const start = lines.findIndex((line) => line.trim() === `## ${title}`)
+  if (start === -1) return []
+  const out = []
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith('## ')) break
+    const bullet = /^\s*[-*]\s+(.*)$/.exec(lines[i])
+    if (bullet) out.push(bullet[1].trim())
+  }
+  return out
+}
+
+/** How many distinct sessions a page represents. */
+function countSessions(markdown, sessionId) {
+  const ids = new Set()
+  for (const line of String(markdown ?? '').split('\n')) {
+    const m = /^source_session:\s*(\S+)/.exec(line)
+    if (m) ids.add(m[1])
+    const e = /^earlier_session:\s*(\S+)/.exec(line)
+    if (e) ids.add(e[1])
+  }
+  if (sessionId) ids.add(sessionId)
+  return ids.size
 }
 
 function firstUserGoal(turns) {
@@ -202,7 +270,8 @@ function decisionKey(text) {
 }
 
 /** Headings whose sections are choices by construction. */
-const DECISION_HEADINGS = /技术选型|选型|方案|决定|决策|architecture|tech stack|choices|decisions|approach|design/i
+const DECISION_HEADINGS =
+  /技术选型|选型|方案|决定|决策|计划|architecture|tech stack|choices|decisions|approach|design|plan/i
 
 /**
  * Bullets under a decision-ish heading, e.g.
@@ -257,19 +326,41 @@ function cleanFragment(raw) {
   text = text.replace(/^[-*>\s]+/, '').replace(/[。.;,，、]+\s*$/, '').trim()
   if (text.length < 8) return null
 
-  // "打包: electron-builder" is a complete decision with one value token, so
-  // the length gate counts tokens in the value alone. A bare sentence still
-  // needs three, which is what keeps "s first" out.
+  // The length gate exists to reject fragments like "s first". It has to work
+  // for languages that do not put spaces between words: counting whitespace
+  // tokens rejected almost every Chinese decision ("桌面壳使用 Electron" is two
+  // tokens and was dropped), which silently emptied the section for exactly the
+  // sessions that need it.
   const labelled = text.match(/^([^:：]{2,30})[:：]\s*(.+)$/)
   const subject = labelled ? labelled[2].trim() : text
-  const words = subject.split(/\s+/).filter((w) => /[\p{L}\p{N}]{2,}/u.test(w))
-  if (words.length < (labelled ? 1 : 3)) return null
+  if (!hasEnoughSubstance(subject, { strict: !labelled })) return null
 
   // A fragment usually starts lowercase or with a dangling word.
   if (/^[a-z]/.test(text) && !/^(?:expo|react|nativewind|node|sqlite|electron|typescript|next|vite|tailwind)\b/i.test(text)) return null
   if (/\b(?:let me|let'?s|i need to|i should|i'?ll try|trying to|maybe|probably)\b/i.test(text)) return null
   if (/\b(?:the|a|an|to|of|and|or|for|with|in|on|that|which|this)\s*$/i.test(text)) return null
   return truncate(text, 200)
+}
+
+/**
+ * Does a fragment carry enough content to be a decision?
+ *
+ * Counts Latin words and CJK characters separately, because one Chinese
+ * character carries roughly a word's worth of meaning. The thresholds are set
+ * so real statements pass and dangling fragments ("s first", "好的") do not.
+ */
+function hasEnoughSubstance(subject, { strict }) {
+  const cjk = (subject.match(/[\u4e00-\u9fff]/gu) || []).length
+  const words = subject
+    .split(/\s+/)
+    .filter((w) => /[\p{L}\p{N}]{2,}/u.test(w) && !/[\u4e00-\u9fff]/u.test(w)).length
+
+  // Four Chinese characters is a complete short decision ("数据库使用 SQLite"
+  // is five); two is filler like "好的". Six Latin letters is not a decision, so
+  // the two counts cannot share one threshold.
+  const cjkMinimum = strict ? 4 : 2
+  const wordMinimum = strict ? 3 : 1
+  return cjk >= cjkMinimum || words >= wordMinimum
 }
 
 function recentFailures(turns, limit = 6) {
@@ -373,8 +464,18 @@ export function writeWiki({ session, turns, summary, packet, config }) {
   }))
 
   const safeSummary = summary ? redactDeep(summary, hits).valueOf() : null
-  const page = renderProjectPage({ session, turns: safeTurns, summary: safeSummary, packet })
+
+  // Read the page that is already there. It is the accumulated record, and the
+  // only honest source for decisions made by earlier sessions.
   const projectFile = path.join(projectsDir, `${slug}.md`)
+  let previous = null
+  try {
+    previous = fs.readFileSync(projectFile, 'utf8')
+  } catch {
+    previous = null
+  }
+
+  const page = renderProjectPage({ session, turns: safeTurns, summary: safeSummary, packet, previous })
   fs.writeFileSync(projectFile, page, 'utf8')
 
   let sessionFile = null

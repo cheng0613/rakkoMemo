@@ -16,6 +16,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { compactJson, formatBytes, renderTurn, truncate } from './schema.js'
 import { redactDeep, hitCount } from './redact.js'
+import { buildPlans, sortItems, statusLabel, streamStage, tally } from './plans.js'
 
 const run = promisify(execFile)
 
@@ -86,6 +87,7 @@ export async function buildPacket({ session, turns, config, summarizer, target }
   const git = cwdMissing ? null : await gitState(session.cwd)
   const tools = toolInventory(safeTurns)
   const attachments = attachmentInventory(safeTurns)
+  const plans = await buildPlans({ turns: safeTurns, summarizer })
   const transcript = renderTranscript(safeTurns, config.summarizer?.maxTranscriptChars ?? 60000)
 
   let summary = null
@@ -115,6 +117,7 @@ export async function buildPacket({ session, turns, config, summarizer, target }
     git,
     tools,
     attachments,
+    plans,
     fallback,
     cwdMissing,
   })
@@ -326,7 +329,7 @@ function renderTranscript(turns, maxChars) {
 
 /* --------------------------------------------------------------- render */
 
-function renderPacket({ session, target, summary, recent, allTurns, git, tools, attachments = [], fallback, cwdMissing }) {
+function renderPacket({ session, target, summary, recent, allTurns, git, tools, attachments = [], plans = null, fallback, cwdMissing }) {
   const now = new Date().toISOString()
   const front = [
     '---',
@@ -417,6 +420,10 @@ function renderPacket({ session, target, summary, recent, allTurns, git, tools, 
     body.push('')
   }
 
+  if (plans && plans.items.length > 0) {
+    body.push(...renderPlans(plans))
+  }
+
   if (tools.counts.length > 0) {
     body.push(
       '## 工具使用',
@@ -455,6 +462,67 @@ function renderPacket({ session, target, summary, recent, allTurns, git, tools, 
  * not run is worse than no example: the agent follows it, fails, and stops
  * trying.
  */
+/**
+ * Render the plan section.
+ *
+ * Two shapes, and the difference is stated rather than hidden:
+ *
+ *   workstreams  the agent kept a structured task list and the tasks fall into
+ *                independent lines of work at different stages. This is the
+ *                most useful form - it says what is in flight and what to pick
+ *                up.
+ *   flat list    same exact tasks, but a single sequence. Presenting one linear
+ *                plan as parallel workstreams would misdescribe the project,
+ *                so the order is preserved and the reader is told it is one plan.
+ *
+ * Either way the tasks are the agent's own, unrewritten. Only status labels and
+ * ordering are applied.
+ */
+function renderPlans(plans) {
+  const lines = ['## 计划进展', '']
+
+  if (plans.streams && plans.streams.length > 0) {
+    lines.push(
+      '> 来自源会话已记录的任务列表（非摘要推断），按其分组展示。每条状态均为原值。',
+      '',
+    )
+    for (const stream of plans.streams) {
+      const stage = streamStage(stream.items)
+      const counts = tally(stream.items)
+      const summary = Object.entries(counts)
+        .filter(([, count]) => count > 0)
+        .map(([status, count]) => `${statusLabel(status)} ${count}`)
+        .join(' · ')
+      lines.push(`### ${stream.name} — ${statusLabel(stage)}`)
+      lines.push(`> ${summary}`)
+      lines.push('')
+      for (const item of sortItems(stream.items)) {
+        lines.push(`- ${statusMark(item.status)} ${item.text}`)
+      }
+      lines.push('')
+    }
+    return lines
+  }
+
+  lines.push('> 来自源会话已记录的任务列表（非摘要推断）。这是一个线性计划，按原顺序排列。', '')
+  // Order is preserved exactly. Re-sorting by status would scramble a plan
+  // whose meaning is its sequence - "verify" belongs last because it runs last.
+  for (const item of plans.items) {
+    lines.push(`- ${statusMark(item.status)} ${item.text}`)
+  }
+  lines.push('')
+  return lines
+}
+
+/** A prefix that reads the same in any monospace font. */
+function statusMark(status) {
+  if (status === 'done') return '[x]'
+  if (status === 'active') return '[>]'
+  if (status === 'blocked') return '[!]'
+  if (status === 'dropped') return '[-]'
+  return '[ ]'
+}
+
 /**
  * Push a summary's headings one level down.
  *
