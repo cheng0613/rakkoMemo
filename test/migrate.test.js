@@ -122,3 +122,26 @@ test('an unparseable MCP config is left alone and reported', () => {
   assert.match(r.out, /跳过（无法解析）/)
   fs.rmSync(box.root, { recursive: true, force: true })
 })
+
+test('the OpenCode config shape is renamed too', () => {
+  // OpenCode keeps its server table directly under `mcp`, not `mcpServers`. The
+  // first version of this script only knew the Claude shape, so OpenCode stayed on
+  // the old name and its relay tools disappeared with no error to explain why.
+  const box = sandbox()
+  seed(box)
+  const cfgDir = path.join(box.home, '.config', 'opencode')
+  fs.mkdirSync(cfgDir, { recursive: true })
+  const cfg = path.join(cfgDir, 'opencode.json')
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({ mcp: { sessionbus: { command: ['node', '/x/server.mjs'], enabled: true } } }, null, 2),
+  )
+
+  const r = runMigrate(box)
+  assert.equal(r.code, 0, r.out)
+  const parsed = JSON.parse(fs.readFileSync(cfg, 'utf8'))
+  assert.ok(parsed.mcp['rakko-memo'], 'the entry must be under the new name')
+  assert.equal(parsed.mcp.sessionbus, undefined)
+  assert.equal(parsed.mcp['rakko-memo'].enabled, true, 'the rest of the entry must survive')
+  fs.rmSync(box.root, { recursive: true, force: true })
+})

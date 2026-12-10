@@ -171,7 +171,10 @@ function updateMcpConfigs() {
       skipped.push(file)
       continue
     }
-    const servers = parsed?.mcpServers ?? parsed?.mcp?.servers
+    // Three shapes in the wild: Claude's `mcpServers`, OpenCode's `mcp` (the
+    // server table itself), and `mcp.servers`. Missing one leaves that agent on
+    // the old server name with no error to explain why its tools vanished.
+    const servers = parsed?.mcpServers ?? (parsed?.mcp && !parsed.mcp.servers ? parsed.mcp : parsed?.mcp?.servers)
     if (!servers || !servers.sessionbus) continue
     if (dryRun) {
       console.log(`    would rename in ${file}`)
