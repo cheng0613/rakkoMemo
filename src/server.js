@@ -111,7 +111,7 @@ function isWriteRoute(req) {
  * and should get the ones that worked. Each outcome is reported separately so a
  * partial success is visible as a partial success.
  */
-async function handoffBatch(store, body) {
+export async function handoffBatch(store, body) {
   const keys = Array.isArray(body?.keys) ? body.keys.filter((k) => typeof k === 'string') : []
   const target = typeof body?.target === 'string' ? body.target : 'opencode'
   const skipSent = body?.skipSent !== false

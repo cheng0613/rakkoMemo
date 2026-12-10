@@ -187,3 +187,43 @@ test('a worktree session joins its repository group', () => {
   fs.rmSync(repo, { recursive: true, force: true })
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+/* ------------------------------------------------- one source of truth */
+
+test('the list and the batch skip agree on what has been sent', async () => {
+  // These are two different code paths - one marks the item, the other refuses
+  // to send it. If they ever disagree, the screen hides a session the batch
+  // would send, or offers one it would skip. Both are silent failures.
+  const { handoffBatch } = await import('../src/server.js')
+  const { dir, config } = tmpConfig()
+  recordTransfer({ sourceKey: 'pi:sent', target: 'cindy', tier: 'C:file' }, config)
+
+  const sent = S({ id: 'sent' })
+  const fresh = S({ id: 'fresh', cwd: '/tmp/other' })
+  const store = {
+    config,
+    byKey: new Map([
+      ['pi:sent', { session: sent, manifest: {} }],
+      ['pi:fresh', { session: fresh, manifest: {} }],
+    ]),
+    sessions: [sent, fresh],
+    lastScanAt: Date.now(),
+        turnCounts: () => new Map([['pi:sent', 100], ['pi:fresh', 100]]),
+  }
+
+  // What the list says.
+  const { groups } = transferCandidates(store, { minTurns: 8 })
+  const listed = new Map(groups.flatMap((g) => g.items.map((i) => [i.key, Boolean(i.sent)])))
+  assert.equal(listed.get('pi:sent'), true, 'the list must mark the recorded one')
+  assert.equal(listed.get('pi:fresh'), false)
+
+  // What the batch does. Both keys are offered, so any disagreement shows up.
+  const result = await handoffBatch(store, { keys: ['pi:sent', 'pi:fresh'], target: 'cindy', skipSent: true })
+  const skipped = new Set((result.results || []).filter((r) => r.skipped).map((r) => r.key))
+
+  for (const [key, sentFlag] of listed) {
+    if (sentFlag) assert.ok(skipped.has(key), `${key} marked sent must be skipped by the batch`)
+    else assert.ok(!skipped.has(key), `${key} not marked sent must not be skipped`)
+  }
+  fs.rmSync(dir, { recursive: true, force: true })
+})
