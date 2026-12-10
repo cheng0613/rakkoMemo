@@ -11,8 +11,13 @@ import { inject, targetCapabilities } from './inject.js'
 import { summarizerReady } from './config.js'
 import { projectKey } from './project.js'
 import { transferIndex, recordTransfer } from './transfers.js'
+import { buildMindmap } from './mindmap.js'
+import { compressSession, readCompressed, writeCompressed } from './compress.js'
+import { projectFacts } from './wiki.js'
+import { transcriptPath } from './archive.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
+const ROOT = path.join(HERE, '..')
 const UI_DIR = path.join(HERE, '..', 'ui')
 
 const MIME = {
@@ -73,6 +78,56 @@ export function createServer(store) {
           return send(res, 200, { ok: true, lastScanAt: store.lastScanAt })
         case '/api/transfer-candidates':
           return send(res, 200, transferCandidates(store))
+        case '/api/mindmap': {
+          // A map is a second view of the same session the packet describes, so
+          // it is built from the packet's own structured data rather than by
+          // reading the transcript again. Two readers would drift.
+          const key = url.searchParams.get('key')
+          const entry = store.byKey.get(key)
+          if (!entry) return send(res, 404, { error: 'unknown session' })
+          const session = publicSession(entry.session)
+          // The packet is built without a model, but compression needs one. They
+          // are different jobs: the packet's structural branches are pure data,
+          // while the narrative is a model summary. Sharing one instance made the
+          // map wait for a summary it never used.
+          const summarizer = new Summarizer(store.config)
+          // No summariser here on purpose.
+          //
+          // The map's narrative comes from the compression cache, not from the
+          // packet's summary. Passing a summariser made every map request run a
+          // fresh LLM summarisation first - 18 seconds on a 400-turn session,
+          // every time the view was opened - for a summary the map does not use.
+          // The structural branches (plans, attachments, related, code state) do
+          // not need a model at all.
+          const packet = await buildPacket({
+            session,
+            turns: store.turnsFor(key) || [],
+            config: store.config,
+            summarizer: null,
+            sessions: store.sessions,
+            turnCounts: store.turnCounts(),
+          })
+
+          // Compression takes minutes on a long session, so it is served from
+          // cache keyed on the archive file. `rebuild=1` recompresses - without
+          // an escape hatch a bad result could never be replaced.
+          const compression = await servedCompression(store, entry, summarizer, {
+            rebuild: url.searchParams.get('rebuild') === '1',
+          })
+          return send(
+            res,
+            200,
+            buildMindmap({
+              session,
+              data: { ...packet.data, compression },
+              // Project-level knowledge, when this project has a page. Absent
+              // page means no branch, not an empty one: the map must not imply
+              // a project with no accumulated history when there simply is no
+              // page yet.
+              wiki: projectFacts(session.cwd, store.config),
+            }),
+          )
+        }
         case '/api/handoff':
           return handoff(store, url.searchParams.get('key'), url.searchParams.get('target') || 'opencode')
             .then((result) => send(res, result.ok ? 200 : 500, result))
@@ -83,6 +138,11 @@ export function createServer(store) {
             .then((result) => send(res, 200, result))
             .catch((err) => send(res, 500, { ok: false, error: err.message }))
         default:
+          // Vendor modules first: they are ESM files a browser imports by name,
+          // not part of the UI bundle.
+          if (url.pathname.startsWith('/vendor/')) {
+            return serveVendor(url.pathname.slice('/vendor/'.length), res, req)
+          }
           return serveStatic(url.pathname, res)
       }
     } catch (err) {
@@ -111,6 +171,50 @@ function isWriteRoute(req) {
  * and should get the ones that worked. Each outcome is reported separately so a
  * partial success is visible as a partial success.
  */
+/**
+ * The compressed layers for a session, from cache when the archive is unchanged.
+ *
+ * Compressing a 400-turn session costs a couple of minutes of model time. Doing
+ * that on every request to draw a map would make the map unusable, so the result
+ * is cached against the archive's size and mtime. If the transcript changed, the
+ * cache describes a conversation that no longer exists and is discarded.
+ *
+ * Returns null when there is no archive to compress or no model to compress with.
+ * A map without this layer is still a map; a map that pretends to have a
+ * narrative it never built is not.
+ */
+async function servedCompression(store, entry, summarizer, { rebuild = false } = {}) {
+  if (!summarizer?.available) return null
+
+  const session = publicSession(entry.session)
+  let archiveFile = null
+  try {
+    archiveFile = transcriptPath(store.config, session)
+  } catch {
+    return null
+  }
+  let stat = null
+  try {
+    stat = fs.statSync(archiveFile)
+  } catch {
+    // No archive means no complete transcript, and compressing the bounded read
+    // would produce a narrative over half a conversation.
+    return null
+  }
+
+  if (!rebuild) {
+    const cached = readCompressed(store.config, session, stat)
+    if (cached) return cached
+  }
+
+  const turns = store.turnsFor(`${session.harness}:${session.id}`, { maxTurns: Infinity }) || []
+  if (turns.length === 0) return null
+
+  const result = await compressSession({ turns, summarizer, config: store.config })
+  writeCompressed(store.config, session, result, stat)
+  return result
+}
+
 export async function handoffBatch(store, body) {
   const keys = Array.isArray(body?.keys) ? body.keys.filter((k) => typeof k === 'string') : []
   const target = typeof body?.target === 'string' ? body.target : 'opencode'
@@ -337,6 +441,60 @@ async function handoff(store, key, target) {
 function publicSession(session) {
   const { raw, ...rest } = session
   return rest
+}
+
+/**
+ * Serve a vendor module from node_modules.
+ *
+ * markmap and d3 are ESM packages that import each other by bare specifier
+ * (`from "d3"`), which a browser cannot resolve on its own. Rather than bundle
+ * them - a build step this project does not have - the exact files are exposed
+ * at /vendor/ and the page declares an import map pointing at them.
+ *
+ * The allow-list is explicit. Serving arbitrary paths under node_modules would
+ * expose every installed package, including ones holding credentials in their
+ * fixtures.
+ */
+const VENDOR_FILES = {
+  'markmap-view.js': 'vendor/markmap-view.mjs',
+  'markmap-common.js': 'vendor/markmap-common.mjs',
+  'markmap-lib.js': 'vendor/markmap-lib.mjs',
+  'd3.js': 'vendor/d3.mjs',
+}
+
+function serveVendor(name, res, requestUrl) {
+  const rel = VENDOR_FILES[name]
+  if (!rel) return send(res, 404, { error: 'unknown module' })
+  const file = path.join(ROOT, rel)
+  if (!fs.existsSync(file)) {
+    // vendor/ is generated, not committed. Saying how to build it turns a
+    // confusing "the map never appears" into a one-line fix.
+    return send(res, 404, {
+      error: 'vendor bundle missing; run: npm run bundle-vendor',
+      file: rel,
+    })
+  }
+
+  // Cache on content, not on the path.
+  //
+  // These files are rebuilt whenever a dependency is upgraded, at the same URL.
+  // A plain max-age served a stale bundle after a rebuild, and the browser kept
+  // reporting an error the file on disk no longer contained - which looks like
+  // the fix not working. The ETag lets a conditional request get a 304 when
+  // nothing changed, so caching is still cheap, and it cannot go stale when
+  // something did.
+  const etag = `"${fs.statSync(file).size.toString(16)}-${fs.statSync(file).mtimeMs.toString(16)}"`
+  if (requestUrl && requestUrl.headers['if-none-match'] === etag) {
+    res.writeHead(304, { ETag: etag })
+    return res.end()
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/javascript; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    ETag: etag,
+  })
+  fs.createReadStream(file).pipe(res)
 }
 
 function serveStatic(pathname, res) {

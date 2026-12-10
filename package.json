@@ -12,17 +12,21 @@
     "start": "node bin/sessionbus.js",
     "doctor": "node bin/sessionbus.js doctor",
     "scan": "node bin/sessionbus.js scan",
-    "desktop": "electron apps/desktop/main.js"
+    "desktop": "electron apps/desktop/main.js",
+    "bundle-vendor": "node scripts/bundle-vendor.js"
   },
   "engines": {
     "node": ">=22.5"
   },
   "dependencies": {
+    "markmap-lib": "^0.18.13",
+    "markmap-view": "^0.18.13",
     "opencode-ai": "^1.19.6"
   },
   "devDependencies": {
     "@anthropic-ai/claude-code": "^2.1.337",
     "@openai/codex": "^0.174.0",
-    "electron": "^45.6.1"
+    "electron": "^45.6.1",
+    "esbuild": "^0.28.2"
   }
 }

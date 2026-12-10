@@ -1,0 +1,297 @@
+// Hierarchical compression.
+//
+// The packet used to hand the model a truncated transcript: 35% of the head and
+// 65% of the tail, with the middle deleted. On a real 415-turn session that meant
+// the model never saw most of the conversation, so nothing in the middle could
+// be summarised, judged, or even mentioned. And once the summary was produced,
+// the process behind it was gone - there was no way to ask "which step went
+// wrong" because the steps no longer existed in any processed form.
+//
+// This compresses in layers instead, and every layer keeps a pointer back:
+//
+//   turns        the archive, unchanged and complete
+//     ↓ split into chunks at natural boundaries
+//   chunks       each summarised on its own, tagged with [startTurn, endTurn]
+//     ↓
+//   overview     one summary of the chunk summaries
+//
+// The pointer is the whole point. A claim in the overview can be followed down to
+// the chunk that made it, and from there to the exact turns in the archive. That
+// is what makes "the map shows compressed content, and a control opens the
+// original" possible at all.
+//
+// Compression is lossy and says so: each chunk states which turn range it covers,
+// so a reader can see whether anything fell between the cracks.
+
+import { renderTurn } from './schema.js'
+
+/** Target size of one chunk, in rendered characters. */
+const DEFAULT_CHUNK_CHARS = 8000
+
+/**
+ * Split turns into chunks, breaking at natural boundaries.
+ *
+ * A boundary is where the user speaks. Starting a chunk mid-exchange splits a
+ * question from its answer, and the summariser then describes half a thought -
+ * which is worse than a slightly uneven chunk size.
+ */
+export function chunkTurns(turns, { maxChars = DEFAULT_CHUNK_CHARS } = {}) {
+  const chunks = []
+  let current = { startTurn: 0, endTurn: 0, turns: [], chars: 0 }
+
+  const flush = () => {
+    if (current.turns.length === 0) return
+    chunks.push(current)
+    current = { startTurn: 0, endTurn: 0, turns: [], chars: 0 }
+  }
+
+  for (const [index, turn] of turns.entries()) {
+    const size = renderTurn(turn)?.length ?? 0
+    const isUser = turn.role === 'user'
+
+    // Break before a user turn once the chunk is full enough.
+    if (current.turns.length > 0 && current.chars + size > maxChars && isUser) {
+      flush()
+    }
+
+    if (current.turns.length === 0) current.startTurn = turn.index ?? index
+    current.turns.push(turn)
+    current.endTurn = turn.index ?? index
+    current.chars += size
+
+    // A single enormous turn still has to be flushed, or a session made of a few
+    // huge tool outputs would become one chunk.
+    if (current.chars >= maxChars * 2) flush()
+  }
+  flush()
+
+  return chunks.map((chunk, i) => ({
+    index: i,
+    startTurn: chunk.startTurn,
+    endTurn: chunk.endTurn,
+    turns: chunk.turns,
+    chars: chunk.chars,
+  }))
+}
+
+/** Render one chunk for the summariser, bounded. */
+export function renderChunk(chunk, { maxChars = DEFAULT_CHUNK_CHARS * 1.5 } = {}) {
+  const parts = []
+  for (const turn of chunk.turns) {
+    const body = renderTurn(turn)
+    if (!body) continue
+    parts.push(`### ${turn.role}\n${body}`)
+  }
+  const full = parts.join('\n')
+  if (full.length <= maxChars) return full
+  // Trimming inside a chunk is still a loss, but a bounded one: the chunk's own
+  // pointer says which turns it covers, so the reader knows to go and look.
+  const half = Math.floor(maxChars / 2)
+  return `${full.slice(0, half)}\n… [本段内 ${full.length - maxChars} 字符未展开] …\n${full.slice(-half)}`
+}
+
+const CHUNK_SYSTEM = `You are compressing part of a coding-agent session so it can be reviewed later.
+Rules:
+- Write in the same language the transcript uses.
+- State only what appears in the transcript. If something is uncertain, write 未确认.
+- Do not include secrets, keys, or tokens; write [已隐去] instead.
+- Be concrete: file names, commands, versions, error text.
+
+Output exactly these sections:
+
+## 本段内容
+One or two sentences: what happened in this part of the conversation.
+
+## 决策
+Bullets. Choices actually made here. Write 无 if none.
+
+## 失误与返工
+Bullets. Things that went wrong, approaches abandoned, or work the user asked to redo. Write 无 if none.
+This is the most important section: it is what a later reader needs in order to avoid repeating a mistake.
+
+## 离题内容
+Bullets. Talk that was not about the project - unrelated questions, pasted credentials, small talk. Write 无 if none.
+
+## 产物
+Files created or modified, commands that mattered. Write 无 if none.`
+
+const OVERVIEW_SYSTEM = `You are joining summaries of consecutive parts of one coding-agent session into a single overview.
+Rules:
+- Write in the same language the part summaries use.
+- Preserve every concrete fact: file names, versions, error text.
+- Keep the parts in order and name which part each conclusion comes from, like （第 3 段）.
+- Never invent. Mark uncertainty as 未确认.
+
+Output exactly these sections:
+
+## 目标
+What the session was ultimately trying to achieve.
+
+## 脉络
+Numbered list, in order. For each meaningful stretch of work: what was done, and whether it held up.
+Call out wrong turns explicitly - a later reader needs to know what not to repeat.
+
+## 已定决策
+Bullets, with reasons when given.
+
+## 未完成
+Numbered list of what is genuinely still open.
+
+## 应忽略的内容
+Bullets. Unrelated talk, pasted secrets, dead ends. Write 无 if none.`
+
+/**
+ * Compress a session in two layers.
+ *
+ * Returns the chunk summaries and the overview, both with pointers. The caller
+ * decides how deep to go: `reportMode` in the config could futurely stop at the
+ * chunks, and nothing here assumes the overview exists.
+ *
+ * A model failure is not fatal. Chunks that could not be summarised are reported
+ * as such with their turn range, so a gap in the map is visible rather than
+ * silently absent.
+ */
+export async function compressSession({
+  turns,
+  summarizer,
+  config,
+  maxChars = DEFAULT_CHUNK_CHARS,
+  language,
+} = {}) {
+  const chunks = chunkTurns(turns, { maxChars })
+  const langLine = language ? `\nWrite in this language: ${language}` : ''
+
+  const parts = []
+  const failures = []
+
+  for (const chunk of chunks) {
+    const body = renderChunk(chunk)
+    if (!summarizer || !summarizer.available) {
+      parts.push({
+        index: chunk.index,
+        startTurn: chunk.startTurn,
+        endTurn: chunk.endTurn,
+        text: null,
+        turns: chunk.turns.length,
+        chars: chunk.chars,
+        error: 'no summarizer configured',
+      })
+      continue
+    }
+    let result
+    try {
+      result = await summarizer.summarize(body, { system: CHUNK_SYSTEM + langLine })
+    } catch (err) {
+      result = { ok: false, error: err.message }
+    }
+    if (result?.ok) {
+      parts.push({
+        index: chunk.index,
+        startTurn: chunk.startTurn,
+        endTurn: chunk.endTurn,
+        text: result.text,
+        turns: chunk.turns.length,
+        chars: chunk.chars,
+      })
+    } else {
+      const error = result?.error ?? 'summary failed'
+      failures.push(`part ${chunk.index + 1}: ${error}`)
+      parts.push({
+        index: chunk.index,
+        startTurn: chunk.startTurn,
+        endTurn: chunk.endTurn,
+        text: null,
+        turns: chunk.turns.length,
+        chars: chunk.chars,
+        error,
+      })
+    }
+  }
+
+  // The overview is only meaningful when there is more than one part; with a
+  // single part it would be a summary of a summary for no benefit.
+  let overview = null
+  const summarised = parts.filter((p) => p.text)
+  if (summarised.length > 1 && summarizer?.available) {
+    const joined = summarised
+      .map((p) => `\n## 第 ${p.index + 1} 段（第 ${p.startTurn}–${p.endTurn} 轮）\n${p.text}`)
+      .join('\n')
+    try {
+      const result = await summarizer.summarize(joined, { system: OVERVIEW_SYSTEM + langLine })
+      if (result?.ok) overview = result.text
+      else failures.push(`overview: ${result?.error ?? 'failed'}`)
+    } catch (err) {
+      failures.push(`overview: ${err.message}`)
+    }
+  }
+
+  return {
+    // Every part covers a contiguous turn range, so the reader can always tell
+    // what a claim rests on and where to look for the original.
+    parts,
+    overview,
+    failures,
+    covered: summarised.reduce((sum, p) => sum + p.turns, 0),
+    totalTurns: turns.length,
+    compressedChars: summarised.reduce((sum, p) => sum + (p.text?.length ?? 0), 0),
+    originalChars: chunks.reduce((sum, c) => sum + c.chars, 0),
+  }
+}
+
+/* ------------------------------------------------------------- caching */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+/** Where compressed results are kept. User level, beside the archive. */
+export function compressCacheDir(config) {
+  const dir = config?.relay?.dir || path.join(os.homedir(), '.sessionbus')
+  return path.join(dir, 'compressed')
+}
+
+function cacheFile(config, session) {
+  const safe = (v) => String(v ?? 'unknown').replace(/[^\w.-]/g, '_')
+  return path.join(compressCacheDir(config), safe(session.harness), `${safe(session.id)}.json`)
+}
+
+/**
+ * Read a cached compression, when it still matches the archive.
+ *
+ * Compressing a long session costs minutes of model time, so a viewer that
+ * recompressed on every open would be unusable. The key includes the archive's
+ * size and mtime: if the transcript changed, the cached layers describe a
+ * conversation that no longer exists and must not be shown.
+ */
+export function readCompressed(config, session, archiveStat) {
+  const file = cacheFile(config, session)
+  try {
+    const cached = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!archiveStat) return cached
+    if (cached.archiveSize !== archiveStat.size || cached.archiveMtime !== archiveStat.mtimeMs) return null
+    return cached
+  } catch {
+    return null
+  }
+}
+
+/** Persist a compression result alongside the archive it describes. */
+export function writeCompressed(config, session, result, archiveStat) {
+  const file = cacheFile(config, session)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const payload = {
+    version: 1,
+    harness: session.harness,
+    id: session.id,
+    archiveSize: archiveStat?.size ?? null,
+    archiveMtime: archiveStat?.mtimeMs ?? null,
+    compressedAt: new Date().toISOString(),
+    ...result,
+  }
+  // Temp file then rename: a crash mid-write would otherwise leave a truncated
+  // cache that reads as a valid compression of nothing.
+  const tmp = `${file}.${process.pid}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8')
+  fs.renameSync(tmp, file)
+  return file
+}

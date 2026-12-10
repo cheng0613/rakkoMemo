@@ -10,3 +10,7 @@ relay.config.json
 tmp_*.txt
 *.dump
 .tmp-analysis/
+
+# Rebuilt from node_modules with `npm run bundle-vendor`. Committing 2 MB of
+# generated bundles would drift from the packages they were built from.
+vendor/

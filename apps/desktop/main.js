@@ -115,6 +115,12 @@ function showWindow() {
     },
   })
 
+  // Clear the HTTP cache before the first load. During development the UI and the
+  // vendor bundles are rewritten in place, and a cached copy of a bundle that has
+  // since been fixed makes the fix look like it did not work - the browser keeps
+  // reporting an error the file no longer contains. Not awaited: the load below
+  // queues behind it anyway, and this function is not async.
+  win.webContents.session.clearCache().catch(() => {})
   win.loadURL(baseUrl)
   win.once('ready-to-show', () => {
     win.show()

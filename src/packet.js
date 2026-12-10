@@ -139,6 +139,19 @@ export async function buildPacket({ session, turns, config, summarizer, target, 
     errors,
     attachments: attachments.length,
     related: related.length,
+    // The structured inputs, so a second view (a mind map) can render the same
+    // facts rather than re-deriving them. Returning only counts forced any
+    // consumer to re-read turns and re-pick a plan, which would drift from the
+    // packet the moment either changed.
+    data: {
+      summary,
+      attachments,
+      related,
+      plans,
+      tools,
+      git,
+      cwdMissing,
+    },
     relocated: resolvePacketDir(session, config).relocated,
     redactions: hitCount(redactionHits),
     redactedKinds: [...new Set(redactionHits.map((h) => h.name))],

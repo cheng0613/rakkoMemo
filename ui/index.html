@@ -52,6 +52,19 @@
       </div>
     </section>
 
+    <!-- Bare specifiers: markmap-view imports `d3` and `markmap-common` by name,
+         which a browser cannot resolve without a map. The server exposes the
+         exact files at /vendor, so no bundler is needed. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "markmap-view": "/vendor/markmap-view.js",
+          "markmap-common": "/vendor/markmap-common.js",
+          "markmap-lib": "/vendor/markmap-lib.js",
+          "d3": "/vendor/d3.js"
+        }
+      }
+    </script>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

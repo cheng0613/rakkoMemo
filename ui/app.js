@@ -19,6 +19,7 @@ const state = {
   selected: null,
   hiddenHarnesses: new Set(),
   onlySuggested: false,
+  detailView: 'transcript',
 }
 
 const $ = (id) => document.getElementById(id)
@@ -223,12 +224,420 @@ function renderDetail(detail) {
 
   head.append(renderHandoffBar(detail))
 
+  // A map answers a different question than the transcript: what is the shape of
+  // this session. It is a view toggle rather than a separate screen because it
+  // is about the session already selected.
+  const viewBar = div('viewbar')
+  for (const [id, label] of [['transcript', '转录'], ['map', '导图']]) {
+    const button = document.createElement('button')
+    button.textContent = label
+    button.className = state.detailView === id ? 'on' : ''
+    button.onclick = () => {
+      state.detailView = id
+      renderDetail(detail)
+    }
+    viewBar.append(button)
+  }
+  head.append(viewBar)
+
+  if (state.detailView === 'map') {
+    // The class gives `#detail` a definite height so the SVG has something real
+    // to fit into; without it markmap crops its own drawing.
+    el.classList.add('map-mode')
+    const holder = div('map-holder')
+    holder.append(pad('加载导图…'))
+    el.replaceChildren(head, holder)
+    renderMap(detail.key || state.selected, holder)
+    return
+  }
+  el.classList.remove('map-mode')
+
   const nodes = [head]
   for (const turn of detail.turns) nodes.push(renderTurn(turn))
   if (detail.turns.length === 0) nodes.push(pad('（这个会话没有可解析的转录）'))
   el.replaceChildren(...nodes)
   el.scrollTop = 0
 }
+
+/* ------------------------------------------------------------- mind map */
+
+/**
+ * Wait until the element has a usable size.
+ *
+ * Not requestAnimationFrame: a hidden window never paints, so frames never fire
+ * and the map would never be created at all. Polling the element's own size is
+ * independent of whether anything is being drawn, and resolves as soon as layout
+ * has given the element a width.
+ */
+function whenSized(el, { timeoutMs = 3000 } = {}) {
+  return new Promise((resolve) => {
+    const started = Date.now()
+    const check = () => {
+      if (el.clientWidth > 0 && el.clientHeight > 0) return resolve(true)
+      if (Date.now() - started > timeoutMs) return resolve(false)
+      setTimeout(check, 30)
+    }
+    check()
+  })
+}
+
+/**
+ * Draw a session as a mind map.
+ *
+ * Rendering is markmap, not hand-rolled SVG. The first version drew the tree
+ * itself - layout, curves, folding, zoom, pan - which is several hundred lines
+ * of code doing badly what a maintained library does well. Markmap is the
+ * specialised tool for this: 13k stars, MIT, and it already solves the awkward
+ * parts (text measurement, collision-free rows, animated folding, gestures).
+ *
+ * Markmap consumes Markdown, so the tree is converted to nested headings and
+ * bullets. That is not a workaround: it is the format markmap is designed
+ * around, and it means the same structure can be copied out as text.
+ *
+ * The compressed nodes carry the turn range they cover. Clicking one opens the
+ * original conversation beside the map, because a summary you cannot check is a
+ * claim rather than a summary.
+ */
+async function renderMap(key, holder) {
+  let data
+  try {
+    data = await getJson(`/api/mindmap?key=${encodeURIComponent(key)}`)
+  } catch (err) {
+    holder.replaceChildren(pad(`无法加载导图: ${err.message}`))
+    return
+  }
+  if (!data?.root) {
+    holder.replaceChildren(pad('这个会话没有可生成导图的数据。'))
+    return
+  }
+
+  // id → turn range, so a click can open the original without walking the tree.
+  const ranges = new Map()
+  const indexRanges = (n) => {
+    if (Array.isArray(n.range)) ranges.set(n.id, n.range)
+    for (const c of n.children ?? []) indexRanges(c)
+  }
+  indexRanges(data.root)
+
+  const drawer = div('map-drawer')
+  drawer.hidden = true
+  const mapBox = div('map-canvas')
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('class', 'mindmap')
+  mapBox.append(svg)
+  // A toolbar under the canvas, the way a graph or mind-map viewer has one.
+  // Centring and searching are the two things a reader actually does on a tree
+  // larger than the window; zoom is included because the wheel shortcut is not
+  // discoverable.
+  const bar = div('map-bar')
+  const mapMain = div('map-main')
+  mapMain.append(mapBox, bar)
+  holder.replaceChildren(mapMain, drawer)
+
+  let Markmap
+  try {
+    Markmap = await import('markmap-view')
+  } catch (err) {
+    holder.replaceChildren(pad(`导图组件未加载: ${err.message}`))
+    return
+  }
+
+  // Wait for the SVG to have a real size before markmap measures anything.
+  //
+  // markmap measures node text with getBoundingClientRect against the container.
+  // Creating the view while the panel was still unlaid-out made every measurement
+  // collapse to the fallback width, so each node's box was sized for text that
+  // was never measured - and the real text then overflowed and was clipped. Two
+  // frames is enough for layout to commit, and it is the difference between a
+  // readable map and a row of cut-off boxes.
+  await whenSized(svg)
+
+  const mm = Markmap.Markmap.create(svg, {
+    // Deep levels start folded: a real session has hundreds of leaves, and a map
+    // that opens fully expanded is a wall of text rather than a shape.
+    initialExpandLevel: 3,
+    duration: 260,
+    colorFreezeLevel: 2,
+    // maxWidth is deliberately NOT set.
+    //
+    // It looked like a sensible way to wrap long labels, but in this version it
+    // sizes the label element to maxWidth while the surrounding foreignObject
+    // keeps the unwrapped width - so every node's text overflowed its own box and
+    // was clipped to a sliver. Nodes read as half-drawn. The default (0, no
+    // wrapping) lets the box fit the text, which is what a map wants anyway:
+    // wrapping a label into two lines makes a node look like two nodes.
+  })
+
+  const markdown = treeToMarkdown(data.root, ranges)
+  const { Transformer } = await import('markmap-lib')
+  const transformer = new Transformer()
+  const { root } = transformer.transform(markdown)
+  await mm.setData(root)
+
+  // Fit once the layout has actually settled.
+  //
+  // A single delayed `fit()` was not enough: markmap measures text inside the
+  // container, and until that measurement lands the viewBox is computed from
+  // guesses. Fitting too early crops the drawing - which is what made the map
+  // look like it was cut off at the edges.
+  //
+  // `fit()` is therefore called after the render promise resolves, again after
+  // the animation finishes, and once on the first resize - the last one covers
+  // the case where the panel was still 0px wide when the map was created.
+  // Fit only when fitting stays readable.
+  //
+  // fit() scales the whole tree until it is visible. A real session produces a
+  // tree several times taller than the panel, so fitting shrank the text to about
+  // 0.4x and every label became a smear - the map looked broken although nothing
+  // was clipped. When the tree is that much bigger than the view, showing all of
+  // it is not the useful thing; reading it and panning is.
+  //
+  // So fit is applied only while the resulting scale stays readable. Otherwise the
+  // drawing keeps its natural size, which is what the user expects from a map.
+  //
+  // The retry matters: markmap fills in state.rect after layout, and on the first
+  // attempt it is still zero. Returning without retrying left the map permanently
+  // unfitted behind a "loading" placeholder.
+  const MIN_READABLE_SCALE = 0.85
+  let attempts = 0
+  const fitIfReadable = () => {
+    attempts += 1
+    try {
+      const rect = mm.state?.rect
+      const box = svg.getBoundingClientRect()
+      const contentW = rect ? rect.x2 - rect.x1 : 0
+      const contentH = rect ? rect.y2 - rect.y1 : 0
+
+      // Layout has not happened yet: try again, and give up after a few tries
+      // rather than looping forever.
+      if (!contentW || !contentH || !box.width || !box.height) {
+        if (attempts < 12) setTimeout(fitIfReadable, 150)
+        return
+      }
+
+      const scale = Math.min(box.width / contentW, box.height / contentH)
+      if (scale >= MIN_READABLE_SCALE) {
+        mm.fit()
+      } else {
+        // Too large to fit legibly. Scroll to the root instead of leaving the
+        // view wherever markmap happened to centre it: the tree grows both ways
+        // from the root, so an unpositioned view can open on a corner with the
+        // subject off screen. fit() is still reachable from the toolbar.
+        try {
+          mm.centerNode(mm.state?.data)
+        } catch {
+          /* centring is a convenience */
+        }
+      }
+    } catch {
+      /* fit is cosmetic; a failure must not break the view */
+    }
+  }
+  requestAnimationFrame(fitIfReadable)
+
+  // ---- toolbar ---------------------------------------------------------
+  //
+  // Centring and searching are what a reader does on a tree bigger than the
+  // window. Without them the only way back to the root is to drag blindly, and
+  // the only way to find a node is to fold and unfold until it appears.
+  //
+  // markmap exposes centerNode(node) and its d3 zoom; no extra dependency is
+  // needed for either action.
+
+  /** The markmap datum for a node, so centring does not need its DOM node. */
+  const findDatum = (node) => {
+    const all = []
+    const walk = (n) => {
+      all.push(n)
+      for (const c of n.children ?? []) walk(c)
+    }
+    walk(mm.state?.data ?? {})
+    return all.find((n) => n?.payload?.content && String(n.payload.content).includes(node.label))
+  }
+
+  const centerOnRoot = () => {
+    try {
+      mm.fit()
+    } catch {
+      /* nothing to centre on yet */
+    }
+  }
+
+  const searchInput = document.createElement('input')
+  searchInput.type = 'search'
+  searchInput.className = 'map-search'
+  searchInput.placeholder = '搜索节点…'
+  searchInput.setAttribute('aria-label', '搜索导图节点')
+
+  const searchCount = span('map-hits')
+  searchCount.textContent = ''
+
+  /**
+   * Highlight matches and jump to the first one.
+   *
+   * Matching is on the rendered label, which is what the reader sees. Folding is
+   * not touched: opening every branch to reveal a hit would undo the reader's own
+   * arrangement of the tree.
+   */
+  const runSearch = (raw) => {
+    const needle = String(raw || '').trim().toLowerCase()
+    const nodes = [...svg.querySelectorAll('.markmap-node')]
+    for (const n of nodes) n.classList.remove('mm-hit', 'mm-hit-current')
+
+    if (!needle) {
+      searchCount.textContent = ''
+      return
+    }
+    const hits = nodes.filter((n) => (n.textContent || '').toLowerCase().includes(needle))
+    for (const n of hits) n.classList.add('mm-hit')
+    if (hits.length > 0) hits[0].classList.add('mm-hit-current')
+    searchCount.textContent = hits.length === 0 ? '无匹配' : `${hits.length} 处`
+
+    if (hits.length > 0) {
+      const label = (hits[0].textContent || '').replace(/原文.*$/, '').trim()
+      const datum = findDatum({ label })
+      try {
+        if (datum) mm.centerNode(datum)
+      } catch {
+        /* centring is a convenience; a miss must not clear the results */
+      }
+    }
+  }
+
+  searchInput.addEventListener('input', (e) => runSearch(e.target.value))
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    // Enter cycles to the next hit, which is what a reader expects from a search
+    // field on a large graph.
+    const hits = [...svg.querySelectorAll('.markmap-node.mm-hit')]
+    if (hits.length < 2) return
+    const current = hits.findIndex((n) => n.classList.contains('mm-hit-current'))
+    const next = hits[(current + 1) % hits.length]
+    for (const n of hits) n.classList.remove('mm-hit-current')
+    next.classList.add('mm-hit-current')
+    const label = (next.textContent || '').replace(/原文.*$/, '').trim()
+    try {
+      const datum = findDatum({ label })
+      if (datum) mm.centerNode(datum)
+    } catch {
+      /* ignore */
+    }
+  })
+
+  const zoom = (factor) => () => {
+    try {
+      mm.zoom?.scaleBy?.(svg, factor)
+    } catch {
+      /* zoom is a convenience */
+    }
+  }
+
+  const button = (label, title, onClick) => {
+    const b = document.createElement('button')
+    b.textContent = label
+    b.title = title
+    b.onclick = onClick
+    return b
+  }
+
+  bar.replaceChildren(
+    button('居中', '回到根节点并适应画布', centerOnRoot),
+    button('＋', '放大', zoom(1.25)),
+    button('－', '缩小', zoom(0.8)),
+    searchInput,
+    searchCount,
+  )
+
+  svg.addEventListener('click', (event) => {
+    const target = event.target.closest('.markmap-node')
+    if (!target) return
+    const label = target.textContent || ''
+    const hit = [...ranges.entries()].find(([, range]) => label.includes(`原文 ${range[0]}–${range[1]}`))
+    if (hit) openOriginal(label.replace(/原文.*$/, '').trim(), hit[1])
+  })
+
+  async function openOriginal(nodeLabel, range) {
+    drawer.hidden = false
+    drawer.replaceChildren(pad(`载入第 ${range[0]}–${range[1]} 轮原文…`))
+    try {
+      const detail = await getJson(`/api/session?key=${encodeURIComponent(key)}`)
+      const turns = (detail.turns || []).slice(range[0], range[1] + 1)
+      const head = div('drawer-head')
+      const title = document.createElement('strong')
+      title.textContent = `${nodeLabel} · 第 ${range[0]}–${range[1]} 轮原文`
+      const close = document.createElement('button')
+      close.textContent = '关闭'
+      close.onclick = () => {
+        drawer.hidden = true
+      }
+      head.append(title, close)
+      drawer.replaceChildren(head, ...turns.map(renderTurn))
+      drawer.scrollTop = 0
+    } catch (err) {
+      drawer.replaceChildren(pad(`无法读取原文: ${err.message}`))
+    }
+  }
+}
+
+/**
+ * Convert the tree to nested Markdown.
+ *
+ * Headings carry the first two levels and bullets carry the rest: that is how
+ * markmap decides node weight and initial folding, so the shape of the document
+ * is the shape of the map.
+ *
+ * Detail is appended in parentheses rather than on its own line, because a
+ * multi-line node in markmap splits into two nodes.
+ */
+function treeToMarkdown(root, ranges) {
+  const lines = []
+  const detailOf = (n) => {
+    const range = ranges.get(n.id)
+    const bits = [n.detail, range ? `原文 ${range[0]}–${range[1]}` : null].filter(Boolean)
+    // A long detail line widens the node just as a long label does.
+    const text = bits.join(' · ')
+    return text ? ` (${text.length > 60 ? `${text.slice(0, 60)}…` : text})` : ''
+  }
+
+  // The root is the widest node and sets the whole layout's left margin. A
+  // session title is usually the user's first message, which is a sentence and
+  // not a name - capped hard here, and the full text stays in the transcript.
+  lines.push(`# ${clean(root.label, 24)}${detailOf(root)}`)
+  lines.push('')
+
+  const emit = (n, depth) => {
+    const indent = '  '.repeat(Math.max(0, depth - 1))
+    // Depth 1 becomes a heading; everything below is a bullet.
+    if (depth === 1) {
+      lines.push(`## ${clean(n.label)}${detailOf(n)}`)
+      lines.push('')
+    } else {
+      lines.push(`${indent}- ${clean(n.label)}${detailOf(n)}`)
+    }
+    for (const child of n.children ?? []) emit(child, depth + 1)
+    if (depth === 1 && (n.children ?? []).length > 0) lines.push('')
+  }
+  for (const branch of root.children ?? []) emit(branch, 1)
+
+  return lines.join('\n')
+}
+
+/**
+ * Make a label safe and short enough to be one node.
+ *
+ * Length matters, not just formatting. A session's title is often the user's
+ * entire first message, and markmap gives a node the full width its text asks
+ * for - one node stretched to thousands of pixels and pushed the rest of the
+ * tree off screen. A node is a signpost; the full text lives in the transcript.
+ */
+function clean(text, max = 72) {
+  const flat = String(text ?? '')
+    .replace(/[`*_\[\]#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat
+}
+
 
 /** Target picker plus the hand-off button, and the result of the last run. */
 function renderHandoffBar(detail) {

@@ -680,3 +680,43 @@ export function readWiki(config) {
   }
   return { root, indexFile, index, projects }
 }
+
+/**
+ * Project-level facts from a page, in the shape the mind map wants.
+ *
+ * The page is the record, so this parses the rendered markdown rather than a
+ * side store - the same rule the merge logic follows. A page edited by hand
+ * therefore reads correctly here too.
+ *
+ * Returns null when the project has no page: an absent wiki is not an empty
+ * wiki, and drawing an empty branch would suggest the project has no history.
+ */
+export function projectFacts(cwd, config) {
+  if (!cwd) return null
+  const file = path.join(wikiRoot(config), 'projects', `${projectSlug(cwd)}.md`)
+  let text
+  try {
+    text = fs.readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+
+  const decisions = readSection(text, '已定决策')
+  const pending = readSection(text, '未完成')
+  const stored = /^project:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? null
+  const merged = /^sessions_merged:\s*(\d+)$/m.exec(text)?.[1]
+  const updated = /^updated:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? null
+
+  return {
+    file,
+    cwd: stored,
+    decisions,
+    pending,
+    sessions: merged ? Number(merged) : 1,
+    updatedAt: updated,
+    // The page carries its own warning; the map repeats it rather than
+    // presenting accumulated facts as current ones.
+    stale: /可能已过期/.test(text),
+    cwdMissing: /工作目录已不存在/.test(text),
+  }
+}
