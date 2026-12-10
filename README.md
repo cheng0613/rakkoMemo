@@ -1,4 +1,4 @@
-# sessionbus
+# rakko-memo
 
 本地常驻的 **Agent Harness 会话转接站**。实时镜像本机上所有 Harness 的会话，
 统一成一种格式，让你能看见"哪个会话该转接了"，并把上下文交接给另一个 Agent。
@@ -8,7 +8,7 @@
 ## 桌面壳
 
 `npm run desktop` 启动 Electron。壳本身不含业务逻辑 —— 它在主进程里直接跑现有的
-`Store` + `createServer`，再把窗口指向它，所以面板行为与 `sessionbus serve` 完全一致。
+`Store` + `createServer`，再把窗口指向它，所以面板行为与 `rakko-memo serve` 完全一致。
 
 - **全局热键 `Ctrl+Alt+J`** —— 唤起窗口并聚焦转接控件。可用 `SESSIONBUS_HOTKEY` 覆盖。
   如果默认热键被别的应用占用，会自动降级到 `Ctrl+Alt+K` 并在日志里说明。
@@ -34,12 +34,12 @@
 这样“注册成功但从未触发”和“根本没注册上”可以区分开。排查热键问题时把输出重定向到文件：
 
 ```bash
-npm run desktop > /tmp/sessionbus.log 2>&1
+npm run desktop > /tmp/rakko-memo.log 2>&1
 ```
 
 ### 端口冲突
 
-壳会独占 `127.0.0.1:4317`。如果该端口已被 `sessionbus serve` 占用，壳会**报错退出**，
+壳会独占 `127.0.0.1:4317`。如果该端口已被 `rakko-memo serve` 占用，壳会**报错退出**，
 而不是悄悄连到别人的 server 上 —— 后者会让你以为在操作自己的数据，实际不是。
 
 ## 为什么是"通用"的
@@ -82,18 +82,18 @@ CodeBuddy 是第四种形态：会话不是表也不是日志流，而是
 ## 快速开始
 
 ```bash
-node bin/sessionbus.js doctor            # 哪些 Harness 可读
-node bin/sessionbus.js scan              # 列出本机所有会话 + 正在运行的客户端
-node bin/sessionbus.js clients           # 只看客户端：端口、版本、HTTP 状态
-node bin/sessionbus.js serve             # 面板 + JSON API（默认 4317）
-node --test test/                        # 411 个测试
+node bin/rakko-memo.js doctor            # 哪些 Harness 可读
+node bin/rakko-memo.js scan              # 列出本机所有会话 + 正在运行的客户端
+node bin/rakko-memo.js clients           # 只看客户端：端口、版本、HTTP 状态
+node bin/rakko-memo.js serve             # 面板 + JSON API（默认 4317）
+node --test test/                        # 533 个测试
 
 # 桌面壳（托盘常驻 + 全局热键）
 npm run desktop
 
 # 生成交接包并转接到另一个 Agent
-node bin/sessionbus.js handoff --key opencode:ses_xxx --target opencode
-node bin/sessionbus.js handoff --key cindy:4610fe50 --target opencode --dry-run
+node bin/rakko-memo.js handoff --key opencode:ses_xxx --target opencode
+node bin/rakko-memo.js handoff --key cindy:4610fe50 --target opencode --dry-run
 ```
 
 依赖：Node ≥ 22.5（用内置 `node:sqlite`）。核心功能零 npm 依赖；
@@ -129,7 +129,7 @@ cp relay.config.example.json relay.config.json   # 然后填入 apiKey
 `scan` 和 `clients` 除了读会话，还会扫描本机正在监听的 Agent 客户端。这部分**不需要任何 Harness 配合**，直接问操作系统：
 
 ```bash
-node bin/sessionbus.js clients
+node bin/rakko-memo.js clients
 ```
 
 ```
@@ -146,7 +146,7 @@ node bin/sessionbus.js clients
 
 **它能告诉你什么，不能告诉你什么。** 能：进程存在、监听哪个端口、版本号、HTTP 表面是否应答。不能：Agent 在想什么。`401` 的意思是「活着，需要鉴权」，不是「健康」——所以代码里的措辞刻意不出现“健康/正常/就绪”，并有测试盯着这一点。
 
-被排除的进程：`node`（模型代理和 sessionbus 自身）、`electron`（自己的桌面壳）和一堆系统进程，否则每次都要在一堆噪声里找。
+被排除的进程：`node`（模型代理和 rakko-memo 自身）、`electron`（自己的桌面壳）和一堆系统进程，否则每次都要在一堆噪声里找。
 
 ### 局限
 
@@ -228,8 +228,8 @@ pi 自带 CLI，`pi --mode rpc` 在 stdin/stdout 上说 JSONL。这是官方入�
 
 两个必须注意的点：
 
-- **pi 需要 `models.json`** 才能找到模型。注入器在临时 agent 目录里写一份（provider 名固定为 `sessionbus`，与 `--provider` 参数对应），不碰 Cindy 管理的那个目录。
-- **会话落在 `inject.pi.sessionDir`**，不在 Cindy 当前任务里——因为这是注入器自己起的 pi 进程。`manifests/pi.json` 因此同时读两个目录，否则转接出去的会话 sessionbus 自己读不回来。
+- **pi 需要 `models.json`** 才能找到模型。注入器在临时 agent 目录里写一份（provider 名固定为 `rakko-memo`，与 `--provider` 参数对应），不碰 Cindy 管理的那个目录。
+- **会话落在 `inject.pi.sessionDir`**，不在 Cindy 当前任务里——因为这是注入器自己起的 pi 进程。`manifests/pi.json` 因此同时读两个目录，否则转接出去的会话 rakko-memo 自己读不回来。
 
 RPC 没有 `noReply` 等价物，所以和 B 档一样会触发一轮回复，并复用同一个尾注。
 
@@ -241,7 +241,7 @@ RPC 没有 `noReply` 等价物，所以和 B 档一样会触发一轮回复，�
 
 ### C 档手动流程：Cindy
 
-Cindy 只能走 C 档。**这是 Harness 的属性，不是 sessionbus 未实现。** 已查过的三条路都堵死：
+Cindy 只能走 C 档。**这是 Harness 的属性，不是 rakko-memo 未实现。** 已查过的三条路都堵死：
 
 | 路径 | 结果 |
 | --- | --- |
@@ -250,14 +250,14 @@ Cindy 只能走 C 档。**这是 Harness 的属性，不是 sessionbus 未实现
 | 本地端口 | 54139 / 56866 要鉴权，56862 是私有 RPC（全部 `400`），没有 REST 接口 |
 | 进程 IPC | 5 个进程都是 Electron 内部角色（renderer / gpu / network），不对外 |
 
-所以转接到 Cindy 时，sessionbus 做它能做的那部分（生成交接包、写盘、复制到剪贴板），**剩下的必须由你手动完成**。返回值会带 `manual: true` 和 `sessionId: null`，UI 也会明确显示“未自动注入”——不会把“写了文件”报成“已转接”。
+所以转接到 Cindy 时，rakko-memo 做它能做的那部分（生成交接包、写盘、复制到剪贴板），**剩下的必须由你手动完成**。返回值会带 `manual: true` 和 `sessionId: null`，UI 也会明确显示“未自动注入”——不会把“写了文件”报成“已转接”。
 
 #### 操作步骤
 
 1. **生成交接包**
 
    ```bash
-   node bin/sessionbus.js handoff --key cindy:<sessionId> --target cindy
+   node bin/rakko-memo.js handoff --key cindy:<sessionId> --target cindy
    ```
 
    或者在面板里选源会话、目标选 `cindy（需手动粘贴）`。
@@ -287,7 +287,7 @@ Cindy 只能走 C 档。**这是 Harness 的属性，不是 sessionbus 未实现
 
 #### 为什么不能直接写 Cindy 的数据库
 
-技术上可行（它是 SQLite），但 sessionbus 对**所有源 Harness 数据库只读**（`file:...?mode=ro`）。直接写会有三个问题：绕过 Cindy 自己的状态机与快照逻辑、可能破坏正在运行的会话、且 Cindy 升级后随时失效。允许写入的范围只有两处：`.relay/handoffs/`（交接包）和 `~/.sessionbus/wiki`。
+技术上可行（它是 SQLite），但 rakko-memo 对**所有源 Harness 数据库只读**（`file:...?mode=ro`）。直接写会有三个问题：绕过 Cindy 自己的状态机与快照逻辑、可能破坏正在运行的会话、且 Cindy 升级后随时失效。允许写入的范围只有两处：`.relay/handoffs/`（交接包）和 `~/.rakko-memo/wiki`。
 
 #### 一个替代方案
 
@@ -321,10 +321,10 @@ MCP 提供三个归档工具，让接手 Agent **查**而不是一口气读全�
 
 ## 归档
 
-`~/.sessionbus/archive/` 保存**完整**转录，与 wiki 的压缩包分开：
+`~/.rakko-memo/archive/` 保存**完整**转录，与 wiki 的压缩包分开：
 
 ```
-~/.sessionbus/archive/
+~/.rakko-memo/archive/
 ├── <harness>/<sessionId>.jsonl   ← 一行一个 turn，不截断、不筛选、不经 LLM
 └── blobs/<sha256>.<ext>          ← 附件，按内容哈希去重
 ```
@@ -483,3 +483,21 @@ test/        单元 + 针对本机真实数据的集成测试
 - [ ] B 档 CLI 注入实测（需你提供 claude / codex 可执行文件路径）
 - [ ] Codex manifest（等本机产生会话后验证）
 - [ ] 交接包累积成项目级 Wiki，让后一个会话能读到前一个的结论
+
+## 改名与迁移
+
+本项目原名 `sessionbus`，现名 `rakko-memo`。已有安装需要迁移数据目录：
+
+```bash
+node scripts/migrate-to-rakko-memo.js --dry-run   # 先看会做什么
+node scripts/migrate-to-rakko-memo.js             # 执行
+```
+
+脚本做的事：
+
+1. `~/.sessionbus` → `~/.rakko-memo`（**复制 → 逐文件校验哈希 → 才删除源目录**）
+2. 把已配置的 MCP 里 `sessionbus` 服务名改为 `rakko-memo`
+3. 目标目录非空时**拒绝合并**：两个归档混在一起后无法分辨哪段历史来自哪边
+
+不改也能用：代码会优先读 `~/.rakko-memo`，没有则读 `~/.sessionbus`；
+`SESSIONBUS_*` 环境变量与 `sessionbus` 命令都仍然被识别。

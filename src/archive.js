@@ -11,6 +11,7 @@
 // selection, no LLM. It answers "what actually happened", not "what matters".
 // Distilling is the wiki's job, and the two must not be confused.
 
+import { dataDir } from './paths.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -22,7 +23,7 @@ import { resolveBlobUrl } from './schema.js'
 export function archiveRoot(config) {
   const dir = config.archive?.dir
   if (dir) return path.resolve(dir)
-  return path.join(os.homedir(), '.sessionbus', 'archive')
+  return path.join(dataDir(config), 'archive')
 }
 
 export function transcriptPath(config, session) {

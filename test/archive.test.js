@@ -273,6 +273,6 @@ test('blobPath refuses traversal and unknown names', () => {
 test('archiveRoot defaults to the user-level directory', () => {
   // User-level, so no project git can ever commit a transcript.
   const root = archiveRoot({})
-  assert.ok(root.includes('.sessionbus'))
+  assert.match(root, /\.(rakko-memo|sessionbus)[\\/]archive$/, 'must live in the user data dir')
   assert.ok(path.isAbsolute(root))
 })

@@ -23,6 +23,7 @@
 // Compression is lossy and says so: each chunk states which turn range it covers,
 // so a reader can see whether anything fell between the cracks.
 
+import { dataDir } from './paths.js'
 import { renderTurn } from './schema.js'
 
 /** Target size of one chunk, in rendered characters. */
@@ -293,7 +294,7 @@ import path from 'node:path'
 
 /** Where compressed results are kept. User level, beside the archive. */
 export function compressCacheDir(config) {
-  const dir = config?.relay?.dir || path.join(os.homedir(), '.sessionbus')
+  const dir = dataDir(config)
   return path.join(dir, 'compressed')
 }
 

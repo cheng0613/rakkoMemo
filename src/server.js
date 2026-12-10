@@ -1,5 +1,6 @@
 // Read-only HTTP API + dashboard. No writes to any harness database.
 
+import { envValue } from './paths.js'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -472,7 +473,7 @@ async function handoff(store, key, target) {
       turnCounts: store.turnCounts(),
       isWarm: makeIsWarm({ config: store.config, transcriptPath, fs, compress: { readCompressed, writeCompressed, compressSession } }),
       log: (event, detail) => {
-        if (process.env.SESSIONBUS_DEBUG) console.error('[warm]', event, JSON.stringify(detail))
+        if (envValue('DEBUG')) console.error('[warm]', event, JSON.stringify(detail))
       },
     })
   }

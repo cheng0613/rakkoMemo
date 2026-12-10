@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// sessionbus MCP server (stdio).
+// rakko-memo MCP server (stdio).
 //
-// Purpose: give an agent a way to *ask* sessionbus for context, and give
+// Purpose: give an agent a way to *ask* rakko-memo for context, and give
 // sessionbus a way to *request* that the agent do something.
 //
 // The distinction matters. MCP is a client-server protocol where the agent
@@ -76,7 +76,10 @@ async function handle(line) {
             resources: { subscribe: false, listChanged: true },
             logging: {},
           },
-          serverInfo: { name: 'sessionbus', version: '1.0.0' },
+          // The server name prefixes every tool (mcp__rakko-memo__relay_search), so
+          // it is part of the public surface. scripts/migrate-to-rakko-memo.js
+          // updates the MCP config files that refer to the old name.
+          serverInfo: { name: 'rakko-memo', version: '1.0.0' },
           instructions:
             'sessionbus records sessions across agent harnesses and keeps a redacted wiki of past work. ' +
             'Call relay_status before starting work to see whether the current session is near its context limit. ' +
@@ -107,7 +110,7 @@ async function handle(line) {
         const resources = [
           {
             uri: 'sessionbus://wiki/index',
-            name: 'sessionbus wiki index',
+            name: 'rakko-memo wiki index',
             description: 'Cross-harness index of projects worked on in past sessions.',
             mimeType: 'text/markdown',
           },

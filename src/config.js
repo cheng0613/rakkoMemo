@@ -1,6 +1,7 @@
 // Configuration loading. relay.config.json holds secrets (API keys) and is
 // gitignored; relay.config.example.json is the checked-in template.
 
+import { envValue } from './paths.js'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -18,7 +19,7 @@ export const DEFAULT_CONFIG = {
   // and never lands in a directory the user did not ask for. Agents reach it
   // by path, so the user has to point them at it.
   wiki: {
-    dir: null, // null = ~/.sessionbus/wiki
+    dir: null, // null = <data dir>/wiki
     maxSessionChars: 20000,
   },
   // Full-fidelity archive. Transcripts and attachment blobs are counted
@@ -32,7 +33,7 @@ export const DEFAULT_CONFIG = {
   // the user removes them by hand: a knob that silently deletes transcripts on a
   // timer would be a trap, and nothing here is important enough to guess at.
   archive: {
-    dir: null, // null = ~/.sessionbus/archive
+    dir: null, // null = <data dir>/archive
     softLimitMb: 200,
     blobLimitMb: 2048,
   },
@@ -42,7 +43,7 @@ export const DEFAULT_CONFIG = {
     codex: { enabled: false, bin: 'codex' },
     file: { enabled: true, clipboard: true },
   },
-  // Used only by `sessionbus verify`: which MCP server the tested agent is
+  // Used only by `rakko-memo verify`: which MCP server the tested agent is
   // given, and how long each model call may take.
   verify: {
     mcpServer: null, // null = apps/mcp/server.mjs next to this install
@@ -80,8 +81,12 @@ export function loadConfig(root) {
   // Environment overrides, applied after the file so they win. Useful for
   // pointing the MCP server at a different archive without editing config, and
   // for tests that must not touch the user's real data.
-  if (process.env.SESSIONBUS_ARCHIVE_DIR) config.archive.dir = process.env.SESSIONBUS_ARCHIVE_DIR
-  if (process.env.SESSIONBUS_WIKI_DIR) config.wiki.dir = process.env.SESSIONBUS_WIKI_DIR
+  // Both spellings are accepted: a rename that breaks an existing shell profile
+  // or service definition is a rename the user will undo.
+  const archiveDir = envValue('ARCHIVE_DIR')
+  if (archiveDir) config.archive.dir = archiveDir
+  const wikiDir = envValue('WIKI_DIR')
+  if (wikiDir) config.wiki.dir = wikiDir
 
   config.summarizer.providers = (config.summarizer.providers || []).filter(
     (provider) => provider && provider.baseUrl && provider.model,

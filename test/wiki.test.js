@@ -25,7 +25,9 @@ function turn(role, parts) {
 test('wikiRoot defaults to the home directory, never a project', () => {
   // A wiki inside a project can be committed by accident.
   const root = wikiRoot({})
-  assert.equal(root, path.join(os.homedir(), '.sessionbus', 'wiki'))
+  // Either directory name is valid: an un-migrated install still resolves to the
+  // old one, and the assertion is about it being user-level, not which name won.
+  assert.match(root, /\.(rakko-memo|sessionbus)[\\/]wiki$/)
   assert.ok(!root.startsWith(process.cwd()))
 })
 

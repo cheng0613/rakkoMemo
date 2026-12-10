@@ -269,7 +269,7 @@ body.desktop header::after {
 .handoff-note { font-size: 12px; color: var(--muted); margin: 6px 0; line-height: 1.5; }
 
 /* Running clients. Distinct from harnesses: a client can be listening while
-   sessionbus has no way to read its sessions, and that gap is the point. */
+   rakko-memo has no way to read its sessions, and that gap is the point. */
 #clients { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 16px 8px; }
 #clients .clients-head { font-size: 12px; color: var(--muted); margin-right: 4px; }
 

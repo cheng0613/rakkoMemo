@@ -61,7 +61,7 @@ async function loadClients() {
 }
 
 /**
- * Running agent clients, including ones sessionbus cannot read.
+ * Running agent clients, including ones rakko-memo cannot read.
  *
  * A client that is listening but has no manifest is the most useful thing this
  * panel can show: it is an agent whose sessions are invisible to us.
@@ -88,7 +88,7 @@ function renderClients() {
       '',
       ...(client.probes || []).map((p) => `:${p.port} → ${p.status ?? '---'} ${p.note}`),
       '',
-      client.readable ? `可读，${client.sessions} 个会话` : 'sessionbus 无法读取它的会话',
+      client.readable ? `可读，${client.sessions} 个会话` : 'rakko-memo 无法读取它的会话',
     ]
       .filter(Boolean)
       .join('\n')
@@ -711,7 +711,7 @@ function renderHandoffBar(detail) {
  * it falls back to the HTTP API, so the dashboard behaves identically either way.
  */
 async function runHandoff(key, target) {
-  if (window.sessionbus?.handoff) return window.sessionbus.handoff(key, target)
+  if (window.rakkoMemo?.handoff) return window.rakkoMemo.handoff(key, target)
   const res = await fetch(
     `/api/handoff?key=${encodeURIComponent(key)}&target=${encodeURIComponent(target)}`,
     { method: 'POST' },
@@ -1096,14 +1096,14 @@ $('batch-go').onclick = runBatch
 
 // Desktop shell integration: the global hotkey raises the window and focuses
 // the hand-off controls; the tray can jump straight to a session.
-if (window.sessionbus?.isDesktop) {
+if (window.rakkoMemo?.isDesktop) {
   document.body.classList.add('desktop')
 
-  window.sessionbus.onHotkey(() => {
+  window.rakkoMemo.onHotkey(() => {
     if (!state.selected) return
     const button = document.querySelector('.handoff button.primary')
     button?.focus()
   })
 
-  window.sessionbus.onSelectSession((key) => select(key))
+  window.rakkoMemo.onSelectSession((key) => select(key))
 }

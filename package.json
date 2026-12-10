@@ -1,17 +1,18 @@
 {
-  "name": "sessionbus",
+  "name": "rakko-memo",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Harness-agnostic session relay: read-only mirror of every agent harness on this machine, normalized through declarative manifests.",
+  "description": "Local, always-on memory for agent sessions across harnesses",
   "bin": {
-    "sessionbus": "./bin/sessionbus.js"
+    "rakko-memo": "bin/rakko-memo.js",
+    "sessionbus": "bin/rakko-memo.js"
   },
   "main": "apps/desktop/main.js",
   "scripts": {
-    "start": "node bin/sessionbus.js",
-    "doctor": "node bin/sessionbus.js doctor",
-    "scan": "node bin/sessionbus.js scan",
+    "start": "node bin/rakko-memo.js",
+    "doctor": "node bin/rakko-memo.js doctor",
+    "scan": "node bin/rakko-memo.js scan",
     "desktop": "electron apps/desktop/main.js",
     "bundle-vendor": "node scripts/bundle-vendor.js"
   },

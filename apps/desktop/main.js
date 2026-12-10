@@ -2,8 +2,9 @@
 //
 // The shell owns no session logic. It starts the existing Store + HTTP server
 // in-process and points a window at it, so the dashboard works exactly as it
-// does under `sessionbus serve` and there is one implementation of everything.
+// does under `rakko-memo serve` and there is one implementation of everything.
 
+import { envValue } from '../../src/paths.js'
 import { app, BrowserWindow, Tray, Menu, globalShortcut, shell, nativeImage, ipcMain, clipboard, Notification } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -22,7 +23,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const MANIFEST_DIR = path.join(ROOT, 'manifests')
 const { config, loaded: configLoaded } = loadConfig(ROOT)
 
-const PORT = Number(process.env.SESSIONBUS_PORT ?? 4317)
+const PORT = Number(envValue('PORT') ?? 4317)
 const HOST = '127.0.0.1'
 
 let store = null
@@ -46,7 +47,7 @@ async function main() {
   try {
     await listen(server, PORT, HOST)
   } catch (err) {
-    // Most likely the port is taken by `sessionbus serve`. Fail loudly rather
+    // Most likely the port is taken by `rakko-memo serve`. Fail loudly rather
     // than silently attaching to someone else's server.
     console.error(`cannot listen on ${HOST}:${PORT}: ${err.message}`)
     app.exit(1)
@@ -105,7 +106,7 @@ function showWindow() {
     minHeight: 560,
     show: false,
     backgroundColor: '#0f1115',
-    title: 'sessionbus',
+    title: 'rakko-memo',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(ROOT, 'apps', 'desktop', 'preload.cjs'),
@@ -259,7 +260,7 @@ function quit() {
 /* ---------------------------------------------------------------- hotkey */
 
 function registerHotkey() {
-  const accelerator = resolveHotkey(process.env.SESSIONBUS_HOTKEY)
+  const accelerator = resolveHotkey(envValue('HOTKEY'))
   const ok = globalShortcut.register(accelerator, () => {
     // Logged so a hotkey that registers but never fires is distinguishable
     // from one that was never registered.

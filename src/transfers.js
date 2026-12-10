@@ -15,13 +15,14 @@
 // and the packet path. Not a copy of the transcript - the archive already holds
 // that, and two records of the same fact drift apart.
 
+import { dataDir } from './paths.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
 /** Where transfers are recorded. User level, beside the wiki and archive. */
 export function ledgerPath(config) {
-  const dir = config?.relay?.dir || path.join(os.homedir(), '.sessionbus')
+  const dir = dataDir(config)
   return path.join(dir, 'transfers.json')
 }
 

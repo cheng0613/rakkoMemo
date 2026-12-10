@@ -3,7 +3,9 @@
 
 const { contextBridge, ipcRenderer } = require('electron')
 
-contextBridge.exposeInMainWorld('sessionbus', {
+// Exposed under both names: the rename from sessionbus to rakko-memo must not
+// break a page, script or extension written against the old one.
+const api = {
   handoff: (key, target) => ipcRenderer.invoke('handoff', { key, target }),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   hide: () => ipcRenderer.invoke('hide-window'),
@@ -18,4 +20,7 @@ contextBridge.exposeInMainWorld('sessionbus', {
     return () => ipcRenderer.removeListener('select-session', listener)
   },
   isDesktop: true,
-})
+}
+
+contextBridge.exposeInMainWorld('rakkoMemo', api)
+contextBridge.exposeInMainWorld('sessionbus', api)

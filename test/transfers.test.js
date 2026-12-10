@@ -90,6 +90,6 @@ test('the ledger lives outside any project', () => {
   // Same rule as the wiki and archive: session content must never be committed
   // to the repository it came from.
   const file = ledgerPath({})
-  assert.match(file, /\.sessionbus/)
+  assert.match(file, /\.(rakko-memo|sessionbus)/)
   assert.ok(!file.includes('/sessionBus/'))
 })

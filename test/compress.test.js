@@ -204,5 +204,5 @@ test('writing the cache leaves no temp file behind', () => {
 test('the cache lives outside any project', () => {
   // Same rule as the wiki and archive: session content must not be committable.
   const dir = compressCacheDir({})
-  assert.match(dir, /\.sessionbus/)
+  assert.match(dir, /\.(rakko-memo|sessionbus)/)
 })

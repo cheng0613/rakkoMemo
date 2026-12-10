@@ -18,6 +18,7 @@
 // as much as the content: a claim without a session id cannot be checked, and an
 // unchecked claim is what this whole system exists to avoid.
 
+import { dataDir } from './paths.js'
 import { projectKey } from './project.js'
 import { isRelayStub } from './related.js'
 
@@ -326,7 +327,7 @@ import { createHash } from 'node:crypto'
 
 /** Where briefs are kept. User level, beside the archive and wiki. */
 export function briefCacheDir(config) {
-  const dir = config?.relay?.dir || path.join(os.homedir(), '.sessionbus')
+  const dir = dataDir(config)
   return path.join(dir, 'briefs')
 }
 

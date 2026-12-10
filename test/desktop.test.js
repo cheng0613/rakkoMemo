@@ -41,8 +41,8 @@ test('main.js imports the shared sources from the right depth', () => {
 
 test('the preload bridge exposes only the intended surface', () => {
   const source = fs.readFileSync(path.join(ROOT, 'apps', 'desktop', 'preload.cjs'), 'utf8')
-  const exposed = source.match(/exposeInMainWorld\('sessionbus',\s*\{([\s\S]*?)\n\}\)/)
-  assert.ok(exposed, 'contextBridge.exposeInMainWorld call not found')
+  const exposed = source.match(/const api = \{([\s\S]*?)\n\}/)
+  assert.ok(exposed, 'the bridge object was not found')
   const keys = [...exposed[1].matchAll(/^\s{2}(\w+):/gm)].map((m) => m[1])
   assert.deepEqual(keys.sort(), [
     'handoff',
@@ -61,4 +61,14 @@ test('the tray icon exists and is a PNG', () => {
   assert.ok(fs.existsSync(file))
   const head = fs.readFileSync(file).subarray(0, 8)
   assert.deepEqual([...head], [137, 80, 78, 71, 13, 10, 26, 10])
+})
+
+test('the bridge is exposed under both names, with one surface', () => {
+  // The rename must not break a page or extension written against the old name,
+  // and two separate objects would drift apart.
+  const source = fs.readFileSync(path.join(ROOT, 'apps', 'desktop', 'preload.cjs'), 'utf8')
+  assert.match(source, /exposeInMainWorld\('rakkoMemo', api\)/)
+  assert.match(source, /exposeInMainWorld\('sessionbus', api\)/)
+  const definitions = source.match(/const api = \{/g) ?? []
+  assert.equal(definitions.length, 1, 'one object, not two')
 })

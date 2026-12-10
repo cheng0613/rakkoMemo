@@ -19,6 +19,7 @@
 // every agent and outlives every session, so an unredacted credential in it
 // becomes a plaintext file on disk.
 
+import { dataDir } from './paths.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -29,7 +30,7 @@ import { projectKey } from './project.js'
 export function wikiRoot(config) {
   const dir = config.wiki?.dir
   if (dir) return path.resolve(dir)
-  return path.join(os.homedir(), '.sessionbus', 'wiki')
+  return path.join(dataDir(config), 'wiki')
 }
 
 /**
@@ -95,7 +96,7 @@ export function renderProjectPage({ session, turns, summary, packet, previous })
   // A wiki page outlives the session that wrote it. Without this marker, a
   // stale page is indistinguishable from a current one and every new agent is
   // misled by it.
-  body.push('> 本页由 sessionbus 从会话自动生成。内容可能已过期，动手前请核对代码现状。', '')
+  body.push('> 本页由 rakko-memo 从会话自动生成。内容可能已过期，动手前请核对代码现状。', '')
   if (priorText) {
     body.push(
       `> 摘要与未完成以最近的会话为准；「已定决策」跨会话累积，本页共合并 ${countSessions(priorText, session.id)} 个会话。`,
@@ -614,7 +615,7 @@ export function writeIndex(root) {
   body.push(`generated: ${new Date().toISOString()}`)
   body.push(`projects: ${entries.length}`)
   body.push('---', '')
-  body.push('# sessionbus wiki', '')
+  body.push('# rakko-memo wiki', '')
   body.push('跨会话、跨 Agent Harness 的项目索引。先读本页，再按需读取具体项目页。', '')
   body.push('> 内容由会话自动生成并已脱敏，但可能过期。动手前请核对代码现状。', '')
 
