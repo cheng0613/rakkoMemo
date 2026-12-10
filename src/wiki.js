@@ -23,6 +23,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
+import { projectKey } from './project.js'
 
 /** Where the wiki lives. Never inside a project by default. */
 export function wikiRoot(config) {
@@ -39,11 +40,15 @@ export function wikiRoot(config) {
  */
 export function projectSlug(cwd) {
   if (!cwd) return 'unknown'
-  const normalized = path.resolve(cwd).replace(/\\/g, '/').replace(/\/+$/, '')
+  // Keyed on the resolved project, not the literal directory. A linked worktree
+  // would otherwise become its own page - the same defect Cindy records in its
+  // memory scope resolver, where a worktree shard held no records while the main
+  // repository shard held eighty.
+  const normalized = projectKey(cwd)
   const base = path.basename(normalized) || 'root'
   const safe = base.replace(/[^\w.-]/g, '_').slice(0, 40)
-  // Short hash of the full path keeps two projects with the same basename
-  // apart without putting the whole path in the filename.
+  // Short hash of the full key keeps two projects with the same basename apart
+  // without putting the whole path in the filename.
   let hash = 2166136261
   for (let i = 0; i < normalized.length; i++) {
     hash ^= normalized.charCodeAt(i)
@@ -62,7 +67,9 @@ export function projectSlug(cwd) {
 export function renderProjectPage({ session, turns, summary, packet, previous }) {
   const body = []
   const slug = projectSlug(session.cwd)
-  const priorText = previous ?? ''
+  // `previous` may be a plain string (a direct call with an existing page) or
+  // the {text, adoptedFrom} record returned by readPreviousPage.
+  const priorText = (typeof previous === 'string' ? previous : previous?.text) ?? ''
   const priorDecisions = readSection(priorText, '已定决策')
 
   body.push('---')
@@ -136,6 +143,68 @@ export function renderProjectPage({ session, turns, summary, packet, previous })
   }
 
   return body.join('\n')
+}
+
+/**
+ * Load the page this session should extend.
+ *
+ * Normally that is the file under the current slug. But the slug is derived from
+ * the resolved project key, and the key changed when linked worktrees started
+ * being normalised to their main repository. Pages written under the old scheme
+ * would otherwise be orphaned: the project keeps its accumulated decisions in a
+ * file nothing reads any more, and the next session starts an empty page beside
+ * it.
+ *
+ * So when the current slug has no page, the project directory is scanned for one
+ * whose `project:` field resolves to the same key. Adoption is decided from the
+ * stored path rather than from the filename, because the filename is exactly
+ * what changed.
+ */
+function readPreviousPage(projectsDir, projectFile, cwd) {
+  try {
+    return { text: fs.readFileSync(projectFile, 'utf8'), adoptedFrom: null }
+  } catch {
+    /* no page under the current slug; look for an older one */
+  }
+
+  const key = projectKey(cwd)
+  if (!key || key === 'unknown') return { text: null, adoptedFrom: null }
+
+  let entries = []
+  try {
+    entries = fs.readdirSync(projectsDir).filter((f) => f.endsWith('.md'))
+  } catch {
+    return { text: null, adoptedFrom: null }
+  }
+
+  for (const entry of entries) {
+    const file = path.join(projectsDir, entry)
+    let text
+    try {
+      text = fs.readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    const stored = /^project:\s*(.+)$/m.exec(text)?.[1]?.trim()
+    if (!stored || stored === 'unknown') continue
+    // Compare through the same resolver, so a path that has since been moved
+    // into a worktree still matches its old page.
+    if (projectKey(stored) !== key) continue
+    return { text, adoptedFrom: file, entry }
+  }
+  return { text: null, adoptedFrom: null }
+}
+
+/** Write the page, retiring an older file it was adopted from. */
+function writePage(projectFile, page, previous) {
+  fs.writeFileSync(projectFile, page, 'utf8')
+  if (previous?.adoptedFrom && previous.adoptedFrom !== projectFile) {
+    try {
+      fs.rmSync(previous.adoptedFrom)
+    } catch {
+      /* leaving the old file is harmless: the new one wins on the next read */
+    }
+  }
 }
 
 /**
@@ -468,15 +537,13 @@ export function writeWiki({ session, turns, summary, packet, config }) {
   // Read the page that is already there. It is the accumulated record, and the
   // only honest source for decisions made by earlier sessions.
   const projectFile = path.join(projectsDir, `${slug}.md`)
-  let previous = null
-  try {
-    previous = fs.readFileSync(projectFile, 'utf8')
-  } catch {
-    previous = null
-  }
+  const previous = readPreviousPage(projectsDir, projectFile, session.cwd)
 
   const page = renderProjectPage({ session, turns: safeTurns, summary: safeSummary, packet, previous })
-  fs.writeFileSync(projectFile, page, 'utf8')
+  // The page is written under the current slug. If an older page was adopted
+  // from a previous naming scheme, remove it so the project does not appear
+  // twice - once with the history and once empty.
+  writePage(projectFile, page, previous)
 
   let sessionFile = null
   if (packet?.markdown) {

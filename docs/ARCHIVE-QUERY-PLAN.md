@@ -497,3 +497,38 @@ B 找到第 30 轮的原始命令并标注了轮次，基线完全答不出。
 
 这四条都属于「测试框架的缺陷伪装成被测对象的失败」，因此 `verify` 现在把
 「运行失败」和「没找回」分开报告，不会把配置问题算到迁移头上。
+
+## Worktree 归一化（修 wiki 分页缺陷）
+
+**状态**：✅ 已实现（`src/project.js`，13 个测试）
+
+原实现按 `path.resolve(cwd)` 直接算 wiki 页 slug。`git worktree add` 产生的目录在
+主仓之外，于是**同一个项目被拆成两页**，各自积累一半决策。Cindy 在自己的
+memory scope resolver 里记录了同样的缺陷（#2379）：worktree 分片 0 条记录，
+主仓分片 80 条，`memory_search` 在 worktree 里恒为空。
+
+判定依据：`git rev-parse --git-dir` 与 `--git-common-dir` 不同，且 common-dir
+是 `.git` 布局 → linked worktree。归一为 `<主仓根>/<worktree 内相对路径>`，
+即**只替换 worktree 根，保留子目录身份**。
+
+| 目录 | 归一结果 |
+| --- | --- |
+| 主仓 `repo` | `repo` |
+| linked worktree `feat` | `repo` |
+| worktree 内 `feat/apps/web` | `repo/apps/web` |
+| 主仓内 `repo/apps/web` | `repo/apps/web`（子目录仍是独立项目，语义未变） |
+
+**回落策略**：非 git 目录、git 不可用、超时、bare repo、`--separate-git-dir`
+等非常规布局，一律返回字面路径。猜错的合并会把两个无关项目混进一页，
+事后无法分辨某条决策属于谁；而分得太细只是丢一半历史。**这一侧的错误可以逆向修，那一侧不能。**
+
+### 旧页收养
+
+slug 算法改变后，已有页面会变成孤儿：项目把累积的决策留在没人读的文件里，
+下一次会话在旁边新建一页。所以写入时若当前 slug 无页，会扫描项目目录找
+`project:` 字段解析为同一 key 的旧页，接手其决策并删除旧文件。
+
+收养依据是**页面里存的路径**，不是文件名——文件名正是变了的东西。
+
+实测：`sessionBus-76ln7c.md`（19 条决策）被 `sessionbus-12by4zc.md` 收养，
+写入后 21 条，Electron / 端口 4317 / 热键等早期决策全部保留。
