@@ -12,8 +12,10 @@ import { buildPacket } from '../src/packet.js'
 import { Summarizer } from '../src/summarizer.js'
 import { inject, resolveBin } from '../src/inject.js'
 import { writeWiki, readWiki, projectFacts } from '../src/wiki.js'
-import { writeArchive, readArchive, archiveSize } from '../src/archive.js'
+import { writeArchive, readArchive, archiveSize, transcriptPath } from '../src/archive.js'
 import { recordTransfer } from '../src/transfers.js'
+import { buildProjectBrief, overviewSource } from '../src/aggregate.js'
+import { readCompressed, writeCompressed, compressSession } from '../src/compress.js'
 import { discoverClients, correlate } from '../src/clients.js'
 import { contextRatio } from '../src/schema.js'
 import { STATE_LABELS } from '../src/status.js'
@@ -328,6 +330,35 @@ async function handoff(opts) {
   console.log(`summary  ${summarizer.available ? 'LLM' : 'deterministic fallback (no provider configured)'}`)
   console.log('')
 
+  // Build a project brief first: it is what makes this an external memory rather
+  // than a summary of one conversation. Slow (it may compress several sessions),
+  // and skipped entirely with --no-brief or when there is no model.
+  let projectBrief = null
+  const wantBrief = summarizer.available && !opts['no-summary'] && !opts['no-brief']
+  if (wantBrief) {
+    const overviewFor = overviewSource({
+      store,
+      config,
+      summarizer,
+      transcriptPath,
+      fs,
+      compress: { readCompressed, writeCompressed, compressSession },
+    })
+    projectBrief = await buildProjectBrief({
+      source: session,
+      sessions: store.sessions,
+      turnCounts: store.turnCounts(),
+      overviewFor,
+      summarizer,
+      config,
+    })
+    if (projectBrief.ok) {
+      console.log(`brief    ${projectBrief.sessions.length} 个会话 · ${projectBrief.chars} 字符`)
+    } else {
+      console.log(`brief    skipped: ${projectBrief.reason}`)
+    }
+  }
+
   const packet = await buildPacket({
     session,
     turns,
@@ -336,6 +367,7 @@ async function handoff(opts) {
     target,
     sessions: store.sessions,
     turnCounts: store.turnCounts(),
+    projectBrief,
   })
   console.log(`packet   ${packet.file}`)
   if (packet.fallback && packet.errors.length > 0) {

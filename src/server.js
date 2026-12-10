@@ -13,6 +13,7 @@ import { projectKey } from './project.js'
 import { transferIndex, recordTransfer } from './transfers.js'
 import { buildMindmap } from './mindmap.js'
 import { compressSession, readCompressed, writeCompressed } from './compress.js'
+import { buildProjectBrief, overviewSource } from './aggregate.js'
 import { projectFacts } from './wiki.js'
 import { transcriptPath } from './archive.js'
 
@@ -392,6 +393,29 @@ async function handoff(store, key, target) {
   const turns = store.turnsFor(key) || []
   const summarizer = new Summarizer(store.config)
 
+  // Same order as the CLI: brief first, then the packet that carries it. The two
+  // entry points must produce the same document, or a handoff from the panel
+  // would be a different artefact from the same handoff on the command line.
+  let projectBrief = null
+  if (summarizer.available) {
+    const overviewFor = overviewSource({
+      store,
+      config: store.config,
+      summarizer,
+      transcriptPath,
+      fs,
+      compress: { readCompressed, writeCompressed, compressSession },
+    })
+    projectBrief = await buildProjectBrief({
+      source: session,
+      sessions: store.sessions,
+      turnCounts: store.turnCounts(),
+      overviewFor,
+      summarizer,
+      config: store.config,
+    })
+  }
+
   const packet = await buildPacket({
     session,
     turns,
@@ -400,6 +424,7 @@ async function handoff(store, key, target) {
     target,
     sessions: store.sessions,
     turnCounts: store.turnCounts(),
+    projectBrief,
   })
 
   const delivery = await inject({

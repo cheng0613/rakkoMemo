@@ -215,7 +215,11 @@ test('the truncate tail is stripped from a title', () => {
   })
 })
 
-test('a title that is a whole handoff packet is replaced with a placeholder', () => {
+test('a session whose title is a whole handoff packet is not offered at all', () => {
+  // This used to be shown with a placeholder title. Such a session is the
+  // residue of an earlier transfer - a packet pasted into an agent that cannot be
+  // created programmatically - and re-transferring it transfers a transfer. It is
+  // excluded outright, which also removes the need to sanitise its front matter.
   return buildPacket({
     session,
     turns,
@@ -223,8 +227,8 @@ test('a title that is a whole handoff packet is replaced with a placeholder', ()
     sessions: [session, at('claude', 'b', { title: '---\nsource: cindy/x\nsource_session: y' })],
     turnCounts: counts({ 'claude:b': 401 }),
   }).then((p) => {
-    assert.match(p.markdown, /交接包内容，无标题/)
     assert.ok(!/source_session: y/.test(p.markdown), 'the raw front matter must not be shown')
+    assert.ok(!/claude:b/.test(p.markdown), 'the residue session must not be listed')
   })
 })
 

@@ -61,7 +61,19 @@ export { SUMMARY_SYSTEM }
  * @param {string} [options.target] Target harness id, for the front matter.
  * @returns {Promise<object>} { markdown, file, summary, fallback, errors }
  */
-export async function buildPacket({ session, turns, config, summarizer, target, sessions, turnCounts }) {
+export async function buildPacket({
+  session,
+  turns,
+  config,
+  summarizer,
+  target,
+  sessions,
+  turnCounts,
+  // A cross-session brief, when the caller could build one. It is passed in
+  // rather than produced here because building it needs every session on the
+  // project, and buildPacket only ever sees the one being handed off.
+  projectBrief = null,
+}) {
   const errors = []
 
   // Redact first, before anything reads a turn. Everything downstream - turn
@@ -100,7 +112,17 @@ export async function buildPacket({ session, turns, config, summarizer, target, 
 
   let summary = null
   let fallback = false
-  if (summarizer && transcript) {
+
+  // The project brief wins over the single-session summary when present.
+  //
+  // This tool exists to be an external memory, and the unit of that memory is the
+  // project, not one conversation. A summary of the session being handed off
+  // cannot mention a decision made three sessions ago - it was never in the room.
+  // When a brief exists it is the better answer to "what does this project know",
+  // so it replaces the narrower one rather than being added beside it.
+  if (projectBrief?.ok && projectBrief.brief) {
+    summary = projectBrief.brief
+  } else if (summarizer && transcript) {
     const result = await summarizer.summarize(transcript, { session })
     if (result.ok) summary = result.text
     else {

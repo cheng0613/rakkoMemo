@@ -14,6 +14,8 @@
 // than a missing one: the agent spends real context chasing a session that was
 // never about this work.
 
+import { projectKey } from './project.js'
+
 /** Normalise a path so `D:\x` and `d:/x/` compare equal. */
 export function normalizePath(value) {
   if (typeof value !== 'string') return ''
@@ -43,14 +45,17 @@ export function normalizePath(value) {
  */
 export function relatedSessions(sessions, source, { minTurns = 8, turnCounts = null, limit = 6 } = {}) {
   if (!Array.isArray(sessions) || !source) return []
-  const cwd = normalizePath(source.cwd)
+  // Compare by resolved project, not by literal path. Grouping the wiki uses
+  // projectKey so a worktree and its repository share a page; a related-session
+  // list that compared raw paths would disagree with the page it sits next to.
+  const cwd = source.cwd ? projectKey(source.cwd) : ''
   const sourceKey = `${source.harness}:${source.id}`
 
   const candidates = []
   for (const session of sessions) {
     if (!session || session.id === undefined) continue
     if (`${session.harness}:${session.id}` === sourceKey) continue
-    if (cwd && normalizePath(session.cwd) !== cwd) continue
+    if (cwd && (!session.cwd || projectKey(session.cwd) !== cwd)) continue
     if (!cwd) continue
 
     if (isRelayStub(session.title)) continue
@@ -90,5 +95,10 @@ export function relatedSessions(sessions, source, { minTurns = 8, turnCounts = n
  */
 export function isRelayStub(title) {
   if (typeof title !== 'string') return false
-  return /^交接自\s/.test(title.trim())
+  const text = title.trim()
+  // Two shapes are seen in real data. The second is the one a length rule misses:
+  // a packet pasted into an agent that cannot be created programmatically runs to
+  // 12-18 turns, and its auto-title is the packet's own front matter.
+  if (/^交接自\s/.test(text)) return true
+  return /^-{3,}\s*source:/.test(text)
 }
