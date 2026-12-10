@@ -80,6 +80,9 @@ button:hover { border-color: var(--accent); }
 .chip .why { color: var(--bad); font-size: 11px; }
 
 main { flex: 1; display: flex; min-height: 0; }
+/* `display: flex` beats the `hidden` attribute's default `display: none`, so
+   the panel would stay visible behind the batch screen without this. */
+main[hidden] { display: none; }
 
 aside {
   width: 380px;
@@ -263,3 +266,72 @@ body.desktop header::after {
    sessionbus has no way to read its sessions, and that gap is the point. */
 #clients { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 16px 8px; }
 #clients .clients-head { font-size: 12px; color: var(--muted); margin-right: 4px; }
+
+/* --------------------------------------------------- batch transfer mode */
+
+/* The live dashboard answers "what is happening now"; this answers "what do I
+   want to carry over". They are different questions, so they are different
+   screens rather than one crowded one. */
+#batch { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px 16px 0; }
+#batch[hidden] { display: none; }
+
+.batch-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.batch-bar input[type="search"] {
+  flex: 1 1 240px; min-width: 180px; background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit;
+}
+.batch-bar select {
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 8px; font: inherit;
+}
+.batch-bar .chk { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+
+.batch-groups { flex: 1; overflow-y: auto; min-height: 0; padding-top: 8px; }
+
+.group { border-bottom: 1px solid var(--line); }
+.group-head {
+  display: flex; align-items: center; gap: 8px; padding: 8px 4px;
+  cursor: pointer; position: sticky; top: 0; background: var(--bg); z-index: 1;
+}
+.group-head:hover { background: var(--panel); }
+.group-head .name { font-weight: 500; }
+.group-head .path { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+.group-head .meta { color: var(--muted); font-size: 12px; margin-left: auto; }
+.group-head .missing { color: var(--warn); font-size: 12px; }
+
+.task {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 4px 6px 28px; font-size: 13px;
+}
+.task:hover { background: var(--panel); }
+.task .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task .h { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+.task .n { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.task.sent .t { color: var(--muted); }
+.task .tag {
+  font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  border: 1px solid var(--line); color: var(--muted);
+}
+.task .tag.sent { color: var(--ok); border-color: var(--ok); }
+.task .tag.noise { color: var(--warn); border-color: var(--warn); }
+
+.batch-foot {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 0; border-top: 1px solid var(--line); background: var(--bg);
+}
+.batch-foot button {
+  padding: 6px 18px; border-radius: 6px; cursor: pointer; font: inherit;
+  background: var(--accent); color: #0b1220; border: 1px solid var(--accent); font-weight: 600;
+}
+.batch-foot button:disabled { background: var(--panel); color: var(--muted); border-color: var(--line); cursor: not-allowed; }
+
+/* Per-session result of a batch run. Failures stay visible: a partial success
+   must not look like a full one. */
+.batch-result { padding: 8px 4px; font-size: 13px; border-top: 1px solid var(--line); }
+.batch-result .line { display: flex; gap: 8px; padding: 2px 0; }
+.batch-result .ok { color: var(--ok); }
+.batch-result .bad { color: var(--bad); }
+.batch-result .skip { color: var(--muted); }

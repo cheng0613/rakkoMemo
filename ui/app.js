@@ -443,6 +443,248 @@ buildFilters()
 poll()
 setInterval(poll, POLL_MS)
 
+/* ------------------------------------------------------- batch transfer */
+
+/**
+ * Batch transfer: choose several sessions and send each its own packet.
+ *
+ * Each session gets its own handoff. Merging them into one summary would throw
+ * away everything that makes each session worth transferring - the packet is
+ * already a compression, and compressing it again loses the detail. The server
+ * enforces the same rule, so the two cannot drift.
+ *
+ * Two things are filtered by default, both from real data: short probe sessions,
+ * and sessions that are themselves the residue of an earlier transfer. A real
+ * project directory held 18 sessions of which 13 were exactly that. They stay
+ * available behind a toggle rather than being deleted - hiding something the
+ * user can unhide is honest; pretending it does not exist is not.
+ */
+const batch = {
+  open: false,
+  groups: [],
+  selected: new Set(),
+  collapsed: new Set(),
+  search: '',
+  source: '',
+  hideNoise: true,
+  hideSent: true,
+  onlyExists: false,
+}
+
+async function loadCandidates() {
+  const data = await getJson('/api/transfer-candidates')
+  batch.groups = data.groups || []
+  // A key that vanished from the data must not stay selected.
+  const alive = new Set(batch.groups.flatMap((g) => g.items.map((i) => i.key)))
+  for (const key of [...batch.selected]) if (!alive.has(key)) batch.selected.delete(key)
+  renderBatch()
+}
+
+function visibleItems(group) {
+  const needle = batch.search.trim().toLowerCase()
+  return group.items.filter((item) => {
+    if (batch.hideNoise && item.noise) return false
+    if (batch.hideSent && item.sent) return false
+    if (batch.onlyExists && !group.exists) return false
+    if (batch.source && item.harness !== batch.source) return false
+    if (needle) {
+      const hay = `${item.title || ''} ${group.label} ${item.harness}`.toLowerCase()
+      if (!hay.includes(needle)) return false
+    }
+    return true
+  })
+}
+
+function renderBatch() {
+  const list = $('batch-groups')
+  const sourceSelect = $('batch-source')
+
+  // Source filter option list, kept in sync with what is actually present.
+  const harnesses = [...new Set(batch.groups.flatMap((g) => g.harnesses))].sort()
+  const current = sourceSelect.value
+  if (sourceSelect.options.length - 1 !== harnesses.length) {
+    sourceSelect.replaceChildren(
+      Object.assign(document.createElement('option'), { value: '', textContent: '全部来源' }),
+      ...harnesses.map((h) => Object.assign(document.createElement('option'), { value: h, textContent: h })),
+    )
+    sourceSelect.value = harnesses.includes(current) ? current : ''
+  }
+
+  const rows = []
+  let shown = 0
+  let hidden = 0
+
+  for (const group of batch.groups) {
+    const items = visibleItems(group)
+    hidden += group.items.length - items.filter((i) => !batch.hideNoise || !i.noise).length
+    if (items.length === 0) continue
+
+    const wrap = div('group')
+    const head = div('group-head')
+    const collapsed = batch.collapsed.has(group.key)
+
+    const allSelected = items.every((i) => batch.selected.has(i.key))
+    const box = document.createElement('input')
+    box.type = 'checkbox'
+    box.checked = allSelected
+    box.indeterminate = !allSelected && items.some((i) => batch.selected.has(i.key))
+    box.onclick = (e) => {
+      e.stopPropagation()
+      if (box.checked) for (const i of items) batch.selected.add(i.key)
+      else for (const i of items) batch.selected.delete(i.key)
+      renderBatch()
+    }
+
+    const name = span('name')
+    name.textContent = `${collapsed ? '▸' : '▾'} ${group.label}`
+    const pathEl = span('path')
+    pathEl.textContent = group.cwd || ''
+    const meta = span('meta')
+    meta.textContent = `${items.length} 个任务`
+
+    head.append(box, name, pathEl)
+    if (group.cwd && !group.exists) {
+      const missing = span('missing')
+      missing.textContent = '目录已不存在'
+      head.append(missing)
+    }
+    head.append(meta)
+    head.onclick = () => {
+      if (batch.collapsed.has(group.key)) batch.collapsed.delete(group.key)
+      else batch.collapsed.add(group.key)
+      renderBatch()
+    }
+    wrap.append(head)
+
+    if (!collapsed) {
+      for (const item of items) {
+        const row = div('task')
+        if (item.sent) row.classList.add('sent')
+
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.checked = batch.selected.has(item.key)
+        cb.onchange = () => {
+          if (cb.checked) batch.selected.add(item.key)
+          else batch.selected.delete(item.key)
+          renderBatch()
+        }
+
+        const t = span('t')
+        t.textContent = item.title || '(无标题)'
+        t.title = `${item.key}\n${item.title || ''}`
+
+        const h = span('h')
+        h.textContent = item.harness
+        const n = span('n')
+        n.textContent = `${item.turns}轮·${ago(item.updatedAt)}`
+
+        row.append(cb, t, h, n)
+        if (item.sent) {
+          const tag = span('tag sent')
+          tag.textContent = `已转接→${item.sent.target}`
+          tag.title = `${item.sent.at}\n${item.sent.packetFile || ''}`
+          row.append(tag)
+        }
+        if (item.noise) {
+          const tag = span('tag noise')
+          tag.textContent = '疑似噪音'
+          row.append(tag)
+        }
+        wrap.append(row)
+        shown += 1
+      }
+    }
+    rows.push(wrap)
+  }
+
+  if (rows.length === 0) list.replaceChildren(pad('没有符合条件的人任务。'))
+  else list.replaceChildren(...rows)
+
+  $('batch-summary').textContent = `${shown} 个显示${hidden > 0 ? ` · ${hidden} 个已隐藏` : ''}`
+
+  const count = batch.selected.size
+  $('batch-count').textContent = count === 0 ? '勾选要转接的任务' : `已选 ${count} 个`
+  $('batch-go').disabled = count === 0
+  $('batch-go').textContent = count === 0 ? '开始转接' : `逐份转接 ${count} 个`
+
+  const target = $('batch-target')
+  if (target.options.length === 0) {
+    target.replaceChildren(
+      ...(state.targets.length ? state.targets : ['opencode']).map((h) =>
+        Object.assign(document.createElement('option'), { value: h, textContent: h }),
+      ),
+    )
+  }
+}
+
+async function runBatch() {
+  const keys = [...batch.selected]
+  if (keys.length === 0) return
+  const target = $('batch-target').value
+  const go = $('batch-go')
+  go.disabled = true
+  go.textContent = '转接中…'
+
+  let result
+  try {
+    const res = await fetch('/api/handoff-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys, target, skipSent: true }),
+    })
+    result = await res.json()
+  } catch (err) {
+    result = { ok: false, error: err.message, results: [] }
+  }
+
+  renderBatchResult(result, target)
+  batch.selected.clear()
+  await loadCandidates()
+}
+
+/** Report every outcome. A partial success must not look like a full one. */
+function renderBatchResult(result, target) {
+  const el = $('batch-groups')
+  const box = div('batch-result')
+  const head = div('line')
+  head.append(
+    span(result.failed ? 'bad' : 'ok'),
+    text(`转接完成：${result.sent ?? 0} 成功 · ${result.skipped ?? 0} 跳过 · ${result.failed ?? 0} 失败 → ${target}`),
+  )
+  box.append(head)
+
+  for (const r of result.results || []) {
+    const line = div('line')
+    const tone = r.ok ? 'ok' : r.skipped ? 'skip' : 'bad'
+    const label = r.ok ? '✓' : r.skipped ? '–' : '✗'
+    line.append(span(tone), text(`${label} ${(r.title || r.key).slice(0, 50)}`))
+    if (r.tier) line.append(text(` [${r.tier}]`))
+    if (r.skipped) line.append(text(` (${r.skipped})`))
+    if (r.error) line.append(text(` ${r.error}`))
+    box.append(line)
+  }
+  el.replaceChildren(box)
+}
+
+function setBatchOpen(open) {
+  batch.open = open
+  $('batch').hidden = !open
+  document.querySelector('main').hidden = open
+  $('mode').textContent = open ? '返回面板' : '批量转接'
+  if (open) loadCandidates().catch((err) => {
+    $('batch-groups').replaceChildren(pad(`无法加载: ${err.message}`))
+  })
+}
+
+$('mode').onclick = () => setBatchOpen(!batch.open)
+$('batch-search').oninput = (e) => { batch.search = e.target.value; renderBatch() }
+$('batch-source').onchange = (e) => { batch.source = e.target.value; renderBatch() }
+$('batch-hide-noise').onchange = (e) => { batch.hideNoise = e.target.checked; renderBatch() }
+$('batch-hide-sent').onchange = (e) => { batch.hideSent = e.target.checked; renderBatch() }
+$('batch-only-exists').onchange = (e) => { batch.onlyExists = e.target.checked; renderBatch() }
+$('batch-go').onclick = runBatch
+
 // Desktop shell integration: the global hotkey raises the window and focuses
 // the hand-off controls; the tray can jump straight to a session.
 if (window.sessionbus?.isDesktop) {

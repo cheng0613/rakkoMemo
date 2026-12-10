@@ -12,6 +12,7 @@
       <span class="sub">只读会话镜像 · 跨 Harness</span>
       <div class="spacer"></div>
       <span id="scan" class="muted"></span>
+      <button id="mode" title="切换到批量转接">批量转接</button>
       <button id="refresh" title="重新扫描">刷新</button>
     </header>
 
@@ -27,6 +28,29 @@
         <p class="muted pad">选择一个会话查看转录。</p>
       </article>
     </main>
+
+    <!-- Batch transfer. Hidden until the mode button is pressed, because it
+         answers a different question than the live dashboard does. -->
+    <section id="batch" hidden>
+      <div class="batch-bar">
+        <input id="batch-search" type="search" placeholder="搜索任务或文件夹" />
+        <select id="batch-source"><option value="">全部来源</option></select>
+        <label class="chk"><input id="batch-hide-noise" type="checkbox" checked /> 隐藏噪音</label>
+        <label class="chk"><input id="batch-hide-sent" type="checkbox" checked /> 隐藏已转接</label>
+        <label class="chk"><input id="batch-only-exists" type="checkbox" /> 仅目录仍在的</label>
+        <div class="spacer"></div>
+        <span id="batch-summary" class="muted"></span>
+      </div>
+
+      <div id="batch-groups" class="batch-groups"></div>
+
+      <div class="batch-foot">
+        <span id="batch-count" class="muted">勾选要转接的任务</span>
+        <div class="spacer"></div>
+        <select id="batch-target"></select>
+        <button id="batch-go" disabled>开始转接</button>
+      </div>
+    </section>
 
     <script type="module" src="/app.js"></script>
   </body>

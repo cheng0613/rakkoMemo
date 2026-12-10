@@ -13,6 +13,7 @@ import { Summarizer } from '../src/summarizer.js'
 import { inject, resolveBin } from '../src/inject.js'
 import { writeWiki, readWiki } from '../src/wiki.js'
 import { writeArchive, readArchive, archiveSize } from '../src/archive.js'
+import { recordTransfer } from '../src/transfers.js'
 import { discoverClients, correlate } from '../src/clients.js'
 import { contextRatio } from '../src/schema.js'
 import { STATE_LABELS } from '../src/status.js'
@@ -382,6 +383,22 @@ async function handoff(opts) {
   for (const warning of size.warnings) console.log(`         ⚠ ${warning}`)
 
   const result = await inject({ target, session, markdown: packet.markdown, config })
+  // Record the transfer so the batch screen knows this session has been sent,
+  // whichever path performed it. A CLI transfer and a panel transfer are the
+  // same fact.
+  if (result.ok && !opts['dry-run']) {
+    recordTransfer(
+      {
+        sourceKey: key,
+        sessionId: session.id,
+        harness: session.harness,
+        target,
+        tier: result.tier ?? null,
+        packetFile: packet.file ?? null,
+      },
+      config,
+    )
+  }
   console.log(`\ntier     ${result.tier ?? 'none'}`)
   if (result.ok) {
     console.log(`result   ${result.detail}`)
