@@ -413,6 +413,13 @@ async function handoff(store, key, target) {
       overviewFor,
       summarizer,
       config: store.config,
+      model: summarizer.providers?.[0]?.model ?? null,
+      // Keyed on the session's own update time, not on the archive file.
+      //
+      // A handoff rewrites the archive, so an archive mtime changes on every run
+      // even when the conversation has not - which made every fingerprint unique
+      // and the cache never hit. updatedAt moves when the session does.
+      stampFor: (s) => String(s.updatedAt ?? 0),
     })
   }
 

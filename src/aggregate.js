@@ -149,6 +149,11 @@ export async function buildProjectBrief({
   summarizer,
   config,
   budget = DEFAULT_BUDGET,
+  // Optional: session → a string that changes when its overview would. Used only
+  // to decide whether a cached brief is still valid.
+  stampFor = null,
+  cache = true,
+  model = null,
 } = {}) {
   if (!summarizer?.available) return { ok: false, reason: 'no summarizer configured' }
   if (!source?.cwd) return { ok: false, reason: 'session has no working directory' }
@@ -161,6 +166,33 @@ export async function buildProjectBrief({
     { session: source, role: 'source' },
     ...candidates.map((c) => ({ session: c.session, role: 'earlier' })),
   ]
+
+  // The fingerprint is computed BEFORE any compression runs.
+  //
+  // Overviews are expensive - an uncached session costs a minute of model time -
+  // and the fingerprint does not depend on them, only on which sessions are
+  // involved and when each was last updated. Building the overviews first made
+  // every cached run pay the full cost anyway, which is the opposite of a cache.
+  const fingerprintEntries = entries.map((entry) => ({
+    key: `${entry.session.harness}:${entry.session.id}`,
+    stamp: stampFor ? stampFor(entry.session) : (entry.session.updatedAt ?? null),
+  }))
+  const fingerprint = briefFingerprint(fingerprintEntries, { model })
+  if (cache) {
+    const cached = readCachedBrief(config, fingerprint)
+    if (cached?.brief) {
+      return {
+        ok: true,
+        brief: cached.brief,
+        sessions: cached.sessions ?? [],
+        considered: entries.length,
+        dropped: cached.dropped ?? 0,
+        chars: cached.chars ?? 0,
+        cached: true,
+        cachedAt: cached.createdAt,
+      }
+    }
+  }
 
   const withOverviews = []
   for (const entry of entries) {
@@ -194,8 +226,7 @@ export async function buildProjectBrief({
     return { ok: false, reason: result?.error ?? 'synthesis failed', sessions: composed.used.length }
   }
 
-  return {
-    ok: true,
+  const payload = {
     brief: result.text,
     // Reported so the packet can say what the brief rests on. A brief that
     // silently covered three of forty sessions would read as the whole project.
@@ -204,6 +235,14 @@ export async function buildProjectBrief({
     dropped: composed.dropped.length,
     chars: composed.text.length,
   }
+  if (cache) {
+    try {
+      writeCachedBrief(config, fingerprint, payload)
+    } catch {
+      /* a cache that cannot be written must not fail the handoff */
+    }
+  }
+  return { ok: true, ...payload, cached: false }
 }
 
 /**
@@ -272,4 +311,66 @@ export function overviewSource({ store, config, summarizer, transcriptPath, fs, 
 function flattenParts(result) {
   const parts = (result?.parts ?? []).map((p) => p.text).filter(Boolean)
   return parts.length > 0 ? parts.join('\n') : null
+}
+
+/* ---------------------------------------------------------------- caching */
+
+import fsNode from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+
+/** Where briefs are kept. User level, beside the archive and wiki. */
+export function briefCacheDir(config) {
+  const dir = config?.relay?.dir || path.join(os.homedir(), '.sessionbus')
+  return path.join(dir, 'briefs')
+}
+
+/**
+ * A fingerprint of everything the brief was built from.
+ *
+ * Keyed on the set of contributing sessions and, for each, the state that its
+ * overview came from. Getting this wrong is worse than having no cache: a brief
+ * that silently describes a project as it was an hour ago looks current and is
+ * not - the exact failure this system exists to prevent.
+ *
+ * Archive mtime is included when there is an archive, and the session's
+ * updatedAt when there is not, because that is what the compression was made
+ * from in each case.
+ */
+export function briefFingerprint(entries, { model = null } = {}) {
+  const hash = createHash('sha256')
+  hash.update(String(model ?? ''))
+  // Only the inputs: which sessions, and the state each overview was made from.
+  //
+  // The summary text itself is deliberately not part of this. It is a model
+  // output, so the same input produces a different length and wording every run;
+  // including it made every fingerprint unique and the cache never hit once.
+  for (const entry of [...entries].sort((a, b) => String(a.key).localeCompare(String(b.key)))) {
+    hash.update(`|${entry.key}|${entry.stamp ?? ''}`)
+  }
+  return hash.digest('hex').slice(0, 24)
+}
+
+export function readCachedBrief(config, fingerprint) {
+  const file = path.join(briefCacheDir(config), `${fingerprint}.json`)
+  try {
+    const cached = JSON.parse(fsNode.readFileSync(file, 'utf8'))
+    if (cached?.fingerprint !== fingerprint || !cached?.brief) return null
+    return cached
+  } catch {
+    return null
+  }
+}
+
+export function writeCachedBrief(config, fingerprint, payload) {
+  const dir = briefCacheDir(config)
+  fsNode.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, `${fingerprint}.json`)
+  // Temp file then rename: a crash mid-write would leave a brief that parses as
+  // truncated and would be shown as if it were complete.
+  const tmp = `${file}.${process.pid}.tmp`
+  fsNode.writeFileSync(tmp, JSON.stringify({ fingerprint, createdAt: new Date().toISOString(), ...payload }), 'utf8')
+  fsNode.renameSync(tmp, file)
+  return file
 }

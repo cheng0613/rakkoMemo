@@ -145,6 +145,7 @@ test('the brief covers the source session and its siblings', async () => {
       return `overview of ${s.id}`
     },
     summarizer: fakeSummarizer('## 项目目标\nsomething (pi:src, pi:b)'),
+    cache: false,
   })
   assert.equal(brief.ok, true)
   assert.deepEqual(seen.sort(), ['b', 'src'])
@@ -160,6 +161,7 @@ test('the brief reports which sessions it rests on', async () => {
     turnCounts: turnsMap,
     overviewFor: async () => 'x',
     summarizer: fakeSummarizer('ok'),
+    cache: false,
   })
   assert.equal(brief.sessions.length, 2)
   assert.equal(brief.considered, 2)
@@ -175,6 +177,7 @@ test('a session whose overview fails is dropped, and counted', async () => {
       return 'x'
     },
     summarizer: fakeSummarizer('ok'),
+    cache: false,
   })
   assert.equal(brief.ok, true)
   assert.equal(brief.sessions.length, 1)
@@ -188,6 +191,7 @@ test('with no summaries at all it refuses rather than inventing a brief', async 
     turnCounts: turnsMap,
     overviewFor: async () => null,
     summarizer: fakeSummarizer('ok'),
+    cache: false,
   })
   assert.equal(brief.ok, false)
   assert.match(brief.reason, /no session summaries/)
@@ -296,4 +300,124 @@ test('a session with no overview falls back to its part summaries', async () => 
   assert.match(text, /part one/)
   assert.match(text, /part two/)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+/* ------------------------------------------------------- brief caching */
+
+import { briefFingerprint, readCachedBrief, writeCachedBrief } from '../src/aggregate.js'
+import { mapConcurrent } from '../src/compress.js'
+
+test('the fingerprint covers which sessions and when they changed', () => {
+  const a = briefFingerprint([{ key: 'pi:a', stamp: '1' }], { model: 'm' })
+  const b = briefFingerprint([{ key: 'pi:a', stamp: '2' }], { model: 'm' })
+  const c = briefFingerprint([{ key: 'pi:a', stamp: '1' }, { key: 'pi:b', stamp: '1' }], { model: 'm' })
+  assert.notEqual(a, b, 'a changed session must invalidate')
+  assert.notEqual(a, c, 'a new session must invalidate')
+})
+
+test('the fingerprint does not depend on model output length', () => {
+  // The summary text is a model output: same input, different length every run.
+  // Including it made every fingerprint unique and the cache never hit once.
+  const one = briefFingerprint([{ key: 'pi:a', stamp: '1' }], { model: 'm' })
+  const two = briefFingerprint([{ key: 'pi:a', stamp: '1' }], { model: 'm' })
+  assert.equal(one, two)
+})
+
+test('a different model invalidates the brief', () => {
+  const a = briefFingerprint([{ key: 'pi:a', stamp: '1' }], { model: 'one' })
+  const b = briefFingerprint([{ key: 'pi:a', stamp: '1' }], { model: 'two' })
+  assert.notEqual(a, b)
+})
+
+test('a cached brief round-trips', () => {
+  const { dir, config } = tmpCache()
+  const fp = briefFingerprint([{ key: 'pi:a', stamp: '1' }])
+  writeCachedBrief(config, fp, { brief: 'hello', sessions: [{ id: 'a' }], chars: 5 })
+  const back = readCachedBrief(config, fp)
+  assert.equal(back.brief, 'hello')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a corrupt brief reads as absent, not as empty', () => {
+  const { dir, config } = tmpCache()
+  const fp = briefFingerprint([{ key: 'pi:a', stamp: '1' }])
+  fs.mkdirSync(path.dirname(path.join(dir, 'briefs', `${fp}.json`)), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'briefs', `${fp}.json`), '{ truncated', 'utf8')
+  assert.equal(readCachedBrief(config, fp), null)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a cache hit skips every compression', async () => {
+  // Building overviews before checking the cache made a cached run pay the full
+  // cost anyway - the opposite of a cache.
+  const { dir, config } = tmpCache()
+  let compressed = 0
+  const args = {
+    source: S({ id: 'src' }),
+    sessions: [S({ id: 'src' })],
+    turnCounts: new Map([['pi:src', 100]]),
+    overviewFor: async () => {
+      compressed += 1
+      return 'overview'
+    },
+    summarizer: fakeSummarizer('first brief'),
+    config,
+  }
+  const first = await buildProjectBrief(args)
+  assert.equal(first.cached, false)
+  assert.equal(compressed, 1)
+
+  const second = await buildProjectBrief(args)
+  assert.equal(second.cached, true)
+  assert.equal(compressed, 1, 'a hit must not compress anything')
+  assert.equal(second.brief, first.brief)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+function tmpCache() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-brief-'))
+  return { dir, config: { relay: { dir } } }
+}
+
+/* ---------------------------------------------------------- concurrency */
+
+test('concurrent mapping keeps input order', async () => {
+  // The parts must be in transcript order even though calls finish out of order.
+  const out = await mapConcurrent([3, 1, 2], 3, async (n) => {
+    await new Promise((r) => setTimeout(r, n * 10))
+    return n * 2
+  })
+  assert.deepEqual(out, [6, 2, 4])
+})
+
+test('the concurrency limit is respected', async () => {
+  let inFlight = 0
+  let peak = 0
+  await mapConcurrent(Array.from({ length: 12 }, (_, i) => i), 3, async () => {
+    inFlight += 1
+    peak = Math.max(peak, inFlight)
+    await new Promise((r) => setTimeout(r, 5))
+    inFlight -= 1
+    return 0
+  })
+  assert.ok(peak <= 3, `peak concurrency was ${peak}`)
+})
+
+test('a failing item is caught by the caller, per item', async () => {
+  // mapConcurrent propagates the error - it is a mapper, not a policy holder.
+  // compressSession wraps each call in its own try/catch so one failed chunk
+  // becomes a recorded gap rather than losing the whole session; this pins that
+  // division so nobody moves the catch into the helper and starts swallowing
+  // errors globally.
+  await assert.rejects(
+    () => mapConcurrent([1, 2, 3], 2, async (n) => {
+      if (n === 2) throw new Error('boom')
+      return n
+    }),
+    /boom/,
+  )
+})
+
+test('an empty list maps to nothing', async () => {
+  assert.deepEqual(await mapConcurrent([], 4, async (x) => x), [])
 })

@@ -351,6 +351,14 @@ async function handoff(opts) {
       overviewFor,
       summarizer,
       config,
+      model: summarizer.providers?.[0]?.model ?? null,
+      // What the overview was made from, so the cache invalidates when it changes.
+      // Keyed on the session's own update time, not on the archive file.
+      //
+      // A handoff rewrites the archive, so an archive mtime changes on every run
+      // even when the conversation has not - which made every fingerprint unique
+      // and the cache never hit. updatedAt moves when the session does.
+      stampFor: (s) => String(s.updatedAt ?? 0),
     })
     if (projectBrief.ok) {
       console.log(`brief    ${projectBrief.sessions.length} 个会话 · ${projectBrief.chars} 字符`)
