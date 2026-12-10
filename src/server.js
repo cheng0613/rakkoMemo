@@ -14,6 +14,7 @@ import { transferIndex, recordTransfer } from './transfers.js'
 import { buildMindmap } from './mindmap.js'
 import { compressSession, readCompressed, writeCompressed } from './compress.js'
 import { buildProjectBrief, overviewSource } from './aggregate.js'
+import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
 import { projectFacts } from './wiki.js'
 import { transcriptPath } from './archive.js'
 
@@ -457,6 +458,25 @@ async function handoff(store, key, target) {
     )
   }
 
+  // Warm the project's other sessions in the background.
+  //
+  // Not awaited, and after the transfer has already succeeded: the handoff must
+  // return at the same speed whether or not warming works, and a warm-up failure
+  // must never be reported as a transfer failure. A successful transfer is the
+  // only signal that spending model calls on this project is justified.
+  if (delivery.ok) {
+    warmAfterTransfer({
+      warmer: getWarmer(store),
+      store,
+      session,
+      turnCounts: store.turnCounts(),
+      isWarm: makeIsWarm({ config: store.config, transcriptPath, fs, compress: { readCompressed, writeCompressed, compressSession } }),
+      log: (event, detail) => {
+        if (process.env.SESSIONBUS_DEBUG) console.error('[warm]', event, JSON.stringify(detail))
+      },
+    })
+  }
+
   return {
     ok: delivery.ok,
     manual: Boolean(delivery.manual),
@@ -468,6 +488,24 @@ async function handoff(store, key, target) {
     packetFile: packet.file ?? null,
     error: delivery.ok ? null : delivery.detail ?? 'delivery failed',
   }
+}
+
+/** One warming queue per process, created on first use. */
+let warmerSingleton = null
+function getWarmer(store) {
+  if (warmerSingleton) return warmerSingleton
+  const summarizer = new Summarizer(store.config)
+  if (!summarizer.available) return null
+  const overviewFor = overviewSource({
+    store,
+    config: store.config,
+    summarizer,
+    transcriptPath,
+    fs,
+    compress: { readCompressed, writeCompressed, compressSession },
+  })
+  warmerSingleton = createWarmer({ overviewFor })
+  return warmerSingleton
 }
 
 function publicSession(session) {

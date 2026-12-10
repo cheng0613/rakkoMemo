@@ -15,6 +15,7 @@ import { writeWiki, readWiki, projectFacts } from '../src/wiki.js'
 import { writeArchive, readArchive, archiveSize, transcriptPath } from '../src/archive.js'
 import { recordTransfer } from '../src/transfers.js'
 import { buildProjectBrief, overviewSource } from '../src/aggregate.js'
+import { createWarmer, warmAfterTransfer, makeIsWarm } from '../src/warm.js'
 import { readCompressed, writeCompressed, compressSession } from '../src/compress.js'
 import { discoverClients, correlate } from '../src/clients.js'
 import { contextRatio } from '../src/schema.js'
@@ -450,6 +451,39 @@ async function handoff(opts) {
       console.error(`         ${attempt.tier}: ${attempt.error}`)
     }
     process.exit(1)
+  }
+
+  // Warm the project's other sessions, after the transfer has been reported.
+  //
+  // The panel can leave this running in a live process; a CLI cannot - the
+  // process exits and the queue would die with it, so the compression would be
+  // paid for and thrown away. It is therefore awaited here, but only after the
+  // result is printed, and a failure is reported as a note rather than a failure
+  // of the transfer, which has already succeeded.
+  if (result.ok && !opts['dry-run'] && !opts['no-warm'] && summarizer.available) {
+    const overviewFor = overviewSource({
+      store,
+      config,
+      summarizer,
+      transcriptPath,
+      fs,
+      compress: { readCompressed, writeCompressed, compressSession },
+    })
+    const warmer = createWarmer({ overviewFor })
+    const isWarm = makeIsWarm({ config, transcriptPath, fs, compress: { readCompressed, writeCompressed, compressSession } })
+    const queued = warmAfterTransfer({
+      warmer,
+      store,
+      session,
+      turnCounts: store.turnCounts(),
+      isWarm,
+    })
+    if (queued > 0) {
+      console.log(`\nwarm     ${queued} 个会话后台预压缩中（--no-warm 可关闭）…`)
+      await warmer.idle()
+      const s = warmer.stats()
+      console.log(`         done ${s.done} · failed ${s.failed} · skipped ${s.skipped}`)
+    }
   }
 }
 

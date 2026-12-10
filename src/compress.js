@@ -310,20 +310,35 @@ function cacheFile(config, session) {
  * size and mtime: if the transcript changed, the cached layers describe a
  * conversation that no longer exists and must not be shown.
  */
-export function readCompressed(config, session, archiveStat) {
+export function readCompressed(config, session, archiveStat, updatedAt = null) {
   const file = cacheFile(config, session)
   try {
     const cached = JSON.parse(fs.readFileSync(file, 'utf8'))
-    if (!archiveStat) return cached
-    if (cached.archiveSize !== archiveStat.size || cached.archiveMtime !== archiveStat.mtimeMs) return null
-    return cached
+
+    // A cache is only valid if the thing it was made from is unchanged.
+    //
+    // With an archive, that is the archive's size and mtime. Without one - a
+    // session that has never been handed off - it is the session's own update
+    // time. Requiring an archive meant compression of an unarchived session was
+    // thrown away, so every handoff recompressed it and background warming could
+    // not help at all: the work was done and immediately discarded.
+    if (archiveStat) {
+      return cached.archiveSize === archiveStat.size && cached.archiveMtime === archiveStat.mtimeMs
+        ? cached
+        : null
+    }
+    if (updatedAt !== null && cached.sourceUpdatedAt !== null && cached.sourceUpdatedAt !== undefined) {
+      return cached.sourceUpdatedAt === updatedAt ? cached : null
+    }
+    // Neither anchor available: the entry cannot be validated, so it is not used.
+    return archiveStat === null && updatedAt === null ? cached : null
   } catch {
     return null
   }
 }
 
 /** Persist a compression result alongside the archive it describes. */
-export function writeCompressed(config, session, result, archiveStat) {
+export function writeCompressed(config, session, result, archiveStat, updatedAt = null) {
   const file = cacheFile(config, session)
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const payload = {
@@ -332,6 +347,8 @@ export function writeCompressed(config, session, result, archiveStat) {
     id: session.id,
     archiveSize: archiveStat?.size ?? null,
     archiveMtime: archiveStat?.mtimeMs ?? null,
+    // The fallback anchor when there is no archive to bind to.
+    sourceUpdatedAt: updatedAt ?? null,
     compressedAt: new Date().toISOString(),
     ...result,
   }

@@ -248,6 +248,7 @@ test('an archived session uses its compression cache', async () => {
 test('an unarchived session is compressed, not dropped', async () => {
   // Getting this wrong silently removed every unarchived session from the brief,
   // leaving a project brief built from one conversation.
+  let written = null
   const source = overviewSource({
     store: { turnsFor: () => [{ role: 'user', parts: [] }] },
     config: {},
@@ -258,11 +259,16 @@ test('an unarchived session is compressed, not dropped', async () => {
     fs: { statSync: () => { throw new Error('ENOENT') } },
     compress: {
       readCompressed: () => null,
-      writeCompressed: () => { throw new Error('must not cache without an archive') },
+      writeCompressed: (config, session, result, stat, updatedAt) => {
+        written = { stat, updatedAt }
+      },
       compressSession: async () => ({ overview: 'compressed now', parts: [] }),
     },
   })
-  assert.equal(await source({ harness: 'pi', id: 'a' }), 'compressed now')
+  assert.equal(await source({ harness: 'pi', id: 'a', updatedAt: 1234 }), 'compressed now')
+  // The result is kept, bound to the session's update time. Discarding it made
+  // background warming useless: the work was done and immediately thrown away.
+  assert.deepEqual(written, { stat: null, updatedAt: 1234 })
 })
 
 test('a session with no turns yields no overview', async () => {

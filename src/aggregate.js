@@ -276,8 +276,9 @@ export function overviewSource({ store, config, summarizer, transcriptPath, fs, 
       stat = null
     }
 
-    if (stat) {
-      const cached = compress.readCompressed(config, session, stat)
+    const updatedAt = session.updatedAt ?? null
+    {
+      const cached = compress.readCompressed(config, session, stat, updatedAt)
       if (cached) {
         const text = cached.overview || flattenParts(cached)
         memo.set(key, text)
@@ -300,9 +301,12 @@ export function overviewSource({ store, config, summarizer, transcriptPath, fs, 
     }
     const text = result.overview || flattenParts(result)
     memo.set(key, text)
-    // Only a session with an archive gets a durable cache; the entry's validity
-    // is defined by that archive's mtime, and there is nothing to bind otherwise.
-    if (stat) compress.writeCompressed(config, session, result, stat)
+    // Written even without an archive, bound to the session's update time.
+    //
+    // Skipping it meant an unarchived session's compression was discarded as soon
+    // as it was produced, so background warming could never make a later handoff
+    // faster - it did the work and threw it away.
+    compress.writeCompressed(config, session, result, stat, updatedAt)
     return text
   }
 }
