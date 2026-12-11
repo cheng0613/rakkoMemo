@@ -233,9 +233,38 @@ export function createServer(store) {
           return send(res, 200, { outline })
         }
         case '/api/handoff':
+          // Synchronous, for the CLI-style callers and anything that wants the
+          // answer in one request. The panel uses the job endpoints below instead.
           return handoff(store, url.searchParams.get('key'), url.searchParams.get('target') || 'opencode')
             .then((result) => send(res, result.ok ? 200 : 500, result))
             .catch((err) => send(res, 500, { ok: false, error: err.message }))
+        case '/api/handoff-job': {
+          // Start a handoff and return its id at once.
+          //
+          // A handoff spends most of its time in a model call. Holding the request
+          // open for that gave the panel one long silence, so the work is started
+          // here and reported through `/api/job` while it runs.
+          // POST, not GET: this starts work. A GET that begins a handoff could be
+          // triggered by a prefetch or a browser retry, and starting a model call
+          // for free is not something a link should be able to do.
+          return readJsonBody(req).then((body) => {
+            const key = String(body?.key ?? '')
+            const target = String(body?.target ?? 'opencode')
+            if (!key) return send(res, 400, { error: 'missing key' })
+            if (!store.byKey.has(key)) return send(res, 404, { error: 'unknown session' })
+            const id = store.jobs.start({ key, target }, (progress) => handoff(store, key, target, progress))
+            return send(res, 200, { id })
+          })
+        }
+        case '/api/job': {
+          const id = url.searchParams.get('id')
+          if (!id) return send(res, 400, { error: 'missing id' })
+          const job = store.jobs.get(id)
+          // 404 rather than an empty body: a vanished job means the id is wrong or
+          // five minutes have passed, and either way the caller should stop waiting.
+          if (!job) return send(res, 404, { error: 'unknown job' })
+          return send(res, 200, { job })
+        }
         case '/api/handoff-batch':
           return readJsonBody(req)
             .then((body) => handoffBatch(store, body))
@@ -271,6 +300,7 @@ function isWriteRoute(req) {
   return (
     req.method === 'POST' &&
     (route === '/api/handoff' ||
+      route === '/api/handoff-job' ||
       route === '/api/handoff-batch' ||
       route === '/api/send-selection' ||
       route === '/api/publish')
@@ -660,7 +690,14 @@ export function transferCandidates(store, { minTurns = 8 } = {}) {
  * Writes only to the project's .relay/ directory (tier C) or to the target
  * harness's own session store via its API (tier A).
  */
-async function handoff(store, key, target) {
+/**
+ * Run a handoff, reporting each stage as it goes.
+ *
+ * `progress` is optional: the CLI and the existing callers pass nothing and get
+ * the same behaviour as before. The panel passes one, because a minute of silence
+ * is indistinguishable from a hung request.
+ */
+async function handoff(store, key, target, progress = null) {
   if (!key) return { ok: false, error: 'missing key' }
   const entry = store.byKey.get(key)
   if (!entry) return { ok: false, error: 'unknown session' }
@@ -668,6 +705,9 @@ async function handoff(store, key, target) {
   const session = publicSession(entry.session)
   const turns = store.turnsFor(key) || []
   const summarizer = new Summarizer(store.config)
+
+  // Name the work before it starts, so a slow first stage is not silent.
+  progress?.stage('brief', summarizer.available ? '读取项目其他会话' : '没有可用模型，跳过')
 
   // Same order as the CLI: brief first, then the packet that carries it. The two
   // entry points must produce the same document, or a handoff from the panel
@@ -697,7 +737,14 @@ async function handoff(store, key, target) {
       // and the cache never hit. updatedAt moves when the session does.
       stampFor: (s) => String(s.updatedAt ?? 0),
     })
+    progress?.done('brief', projectBrief?.ok ? `${projectBrief.sessions?.length ?? 0} 个会话` : '没有可用的项目历史')
+  } else {
+    // Not a failure: without a model the packet is still built, just without a
+    // narrative. Saying "skipped" keeps it from looking like something broke.
+    progress?.done('brief', '没有可用模型')
   }
+
+  progress?.stage('packet', summarizer.available ? '压缩并抽取上下文' : '按固定格式整理')
 
   const packet = await buildPacket({
     session,
@@ -709,6 +756,9 @@ async function handoff(store, key, target) {
     turnCounts: store.turnCounts(),
     projectBrief,
   })
+
+  progress?.done('packet', `${(packet.markdown?.length ?? 0).toLocaleString()} 字符`)
+  progress?.stage('deliver', `目标是 ${target}`)
 
   const delivery = await inject({
     target,
@@ -750,6 +800,12 @@ async function handoff(store, key, target) {
         if (envValue('DEBUG')) console.error('[warm]', event, JSON.stringify(detail))
       },
     })
+  }
+
+  if (delivery.ok) {
+    progress?.done('deliver', delivery.manual ? '已复制，需要粘贴一次' : `通过 ${delivery.tier ?? '未知方式'} 送达`)
+  } else {
+    progress?.fail('deliver', delivery.detail ?? '送达失败')
   }
 
   return {

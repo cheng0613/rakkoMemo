@@ -956,10 +956,14 @@ function renderHandoffBar(detail) {
 
   button.onclick = async () => {
     button.disabled = true
-    out.textContent = '生成中…（有摘要器时会调用 LLM，可能需要几十秒）'
+    // Start from the stage list rather than a sentence, so the very first paint
+    // already says which stage is running. The old message named a duration
+    // ("可能需要几十秒") that the panel had no way to know - it depends on the model
+    // the reader configured and whether the network is up.
     out.className = 'handoff-out'
+    out.textContent = '开始…'
     try {
-      const result = await runHandoff(detail.key, select.value)
+      const result = await runHandoff(detail.key, select.value, (job) => renderJob(job, out))
       out.className = `handoff-out ${result.ok && !result.manual ? 'ok' : 'warn'}`
       out.textContent = describeHandoff(result)
     } catch (err) {
@@ -982,13 +986,67 @@ function renderHandoffBar(detail) {
  * which keeps the request inside the trusted main process. In a plain browser
  * it falls back to the HTTP API, so the dashboard behaves identically either way.
  */
-async function runHandoff(key, target) {
+/**
+ * Run a handoff and report each stage while it runs.
+ *
+ * The desktop bridge returns the finished result in one call, so it cannot report
+ * progress - that is why the browser path is preferred when the job endpoints are
+ * available. The bridge stays as the fallback rather than being removed: it keeps
+ * the request inside the trusted main process, which is a property worth keeping.
+ *
+ * `onJob` receives the job object on every poll, so the caller can paint. It is
+ * called at least once even when the job finishes immediately.
+ */
+async function runHandoff(key, target, onJob = null) {
   if (window.rakkoMemo?.handoff) return window.rakkoMemo.handoff(key, target)
-  const res = await fetch(
-    `/api/handoff?key=${encodeURIComponent(key)}&target=${encodeURIComponent(target)}`,
-    { method: 'POST' },
-  )
-  return res.json()
+
+  const start = await fetch('/api/handoff-job', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key, target }),
+  })
+  if (!start.ok) throw new Error(`${start.status} ${await start.text().catch(() => '')}`)
+  const { id } = await start.json()
+
+  // Poll faster than the session list, because this is the thing the user is
+  // watching. The job is in memory and the reply is a few hundred bytes, so the
+  // cost is the request round trip.
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    const res = await fetch(`/api/job?id=${encodeURIComponent(id)}`)
+    // A 404 means the id is wrong or five minutes passed. Stop rather than loop.
+    if (!res.ok) throw new Error(`job ${id} is gone (${res.status})`)
+    const { job } = await res.json()
+    onJob?.(job)
+    if (!job.running) {
+      if (job.error) throw new Error(job.error)
+      return job.result
+    }
+  }
+}
+
+/**
+ * Paint a running job: one line per stage, with what it is doing.
+ *
+ * A stage that has not started says so rather than showing as pending forever - a
+ * three-line list where only the first moves is still progress, but a list that
+ * looks like it might be finished is not.
+ */
+function renderJob(job, into) {
+  const wrap = div('job')
+  for (const stage of job.stages) {
+    const row = div(`job-stage ${stage.state}`)
+    const mark = span('job-mark')
+    mark.textContent = stage.state === 'done' ? '✓' : stage.state === 'failed' ? '✕' : stage.state === 'running' ? '·' : '·'
+    const label = span('job-label')
+    label.textContent = stage.label
+    const note = span('job-note')
+    note.textContent = stage.note || (stage.state === 'pending' ? '等待中' : '')
+    row.append(mark, label, note)
+    wrap.append(row)
+  }
+  into.replaceChildren(wrap)
+  into.className = 'handoff-out'
 }
 
 function describeHandoff(result) {

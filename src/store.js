@@ -15,6 +15,7 @@ import { classify } from './status.js'
 import { DEFAULT_CONFIG } from './config.js'
 import { discoverClients, correlate } from './clients.js'
 import { displayTitle } from './title.js'
+import { createJobQueue } from './jobs.js'
 
 export class Store {
   /**
@@ -40,6 +41,10 @@ export class Store {
     this.clientError = null
     this.clientScanAt = null
     this.clientScanInFlight = null
+    // Long-running handoffs. Owned by the store rather than by the server closure
+    // so that every way of starting a server against this store reports the same
+    // jobs - the desktop shell and `serve` then behave identically.
+    this.jobs = createJobQueue()
   }
 
   /** Load manifests and run a first scan. */

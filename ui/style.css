@@ -65,6 +65,19 @@ button:hover { border-color: var(--accent); }
    the only place the failure is visible without opening it. */
 button.warn { border-color: var(--warn); color: var(--warn); }
 
+/* A handoff that takes a minute. The stages are shown while it runs, so a slow
+   handoff and a hung one are different things on screen. */
+.job { display: flex; flex-direction: column; gap: 3px; }
+.job-stage { display: flex; align-items: baseline; gap: 7px; font-size: 12px; color: var(--muted); }
+.job-mark { width: 10px; text-align: center; flex: none; }
+.job-label { flex: none; }
+.job-note { color: var(--muted); opacity: 0.8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-stage.done { color: var(--text); }
+.job-stage.done .job-mark { color: var(--ok); }
+.job-stage.running { color: var(--text); }
+.job-stage.running .job-mark { color: var(--accent); }
+.job-stage.failed { color: var(--bad); }
+
 /* The pane before a session is chosen. It is the largest area in the window, so
    it answers the question the app exists for rather than saying "pick one". */
 .welcome { padding: 28px 24px; max-width: 620px; }
