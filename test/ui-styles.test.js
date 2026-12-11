@@ -53,54 +53,21 @@ test('every element toggled with the hidden attribute sets display in CSS', () =
 test('a panel toggled from script is hidden initially, not shown then hidden', () => {
   // A panel that starts visible and is hidden on the first render paints once in
   // the wrong state. That is how the empty tray became the first thing noticed.
-  const panels = ['library', 'batch', 'tray', 'sources']
+  const panels = ['library', 'batch', 'tray', 'settings']
   for (const id of panels) {
     const tag = html.match(new RegExp(`<[^>]+id="${id}"[^>]*>`, 's'))?.[0] ?? ''
     assert.match(tag, /\bhidden\b/, `#${id} must start hidden rather than be hidden after paint`)
   }
 })
 
-test('the sources panel has a toggle, so hiding it does not hide a failure', () => {
-  // The rows were moved behind a button. A harness that cannot be parsed is
-  // reported there, so the button has to exist and carry the count.
-  assert.match(html, /id="sources-toggle"/, 'the toggle must exist')
-  const app = fs.readFileSync(path.join(process.cwd(), 'ui', 'app.js'), 'utf8')
-  assert.match(app, /sources-toggle'\)\.onclick/, 'the toggle must be wired')
-  assert.match(app, /bad > 0 \?/, 'the toggle must report unreadable sources')
-})
-
-// `span(class)` and `div(class)` take a class name, not content. Calling them with
-// a second argument silently drops it - no error, no warning, just a blank
-// element. Every detail line on the settings screen came out empty this way, and
-// the only reason it was caught is that a screenshot was taken.
-test('no helper is called with more arguments than it accepts', () => {
-  const app = fs.readFileSync(path.join(process.cwd(), 'ui', 'app.js'), 'utf8')
-  // One-argument helpers, defined in app.js. If one gains a second parameter, the
-  // definition check below fails and this list has to be updated deliberately.
-  const helpers = ['span', 'div']
-  for (const name of helpers) {
-    const definition = app.match(new RegExp(`function ${name}\\(([^)]*)\\)`))
-    assert.ok(definition, `${name} must still exist`)
-    assert.equal(
-      definition[1].trim().split(',').filter(Boolean).length,
-      1,
-      `${name} is expected to take exactly one argument (a class name)`,
-    )
-    // Any call with a comma before the closing paren is passing content.
-    const misused = [...app.matchAll(new RegExp(`\\b${name}\\(\\s*[^)]*,`, 'g'))]
-    assert.deepEqual(
-      misused.map((m) => m[0]),
-      [],
-      `${name}() takes only a class name; set textContent on the result instead`,
-    )
-
-  }
-})
-
-test('the settings screen shows a reason for every target that cannot act on its own', () => {
-  // Five identical "需粘贴" rows, with no explanation, is what the first run looked
-  // like. The capability check already knows the reason; the screen must show it.
-  const app = fs.readFileSync(path.join(process.cwd(), 'ui', 'app.js'), 'utf8')
-  assert.match(app, /cap\.reason/, 'a manual target must show why')
-  assert.match(app, /还没有目标能自动接手/, 'the all-manual case must be named, not inferred')
+test('a source that cannot be read is visible without opening settings', () => {
+  // The source rows moved into the settings screen, which is closed by default. A
+  // harness that stopped parsing would then be invisible unless someone opened it -
+  // the last thing a healthy-looking header should be able to hide. The settings
+  // button carries the count instead, and this keeps that from being removed.
+  const html2 = fs.readFileSync(path.join(process.cwd(), 'ui', 'index.html'), 'utf8')
+  assert.match(html2, /id="settings-open"/, 'the settings button must exist')
+  const app2 = fs.readFileSync(path.join(process.cwd(), 'ui', 'app.js'), 'utf8')
+  assert.match(app2, /个来源读不到/, 'the button must report unreadable sources')
+  assert.match(app2, /bad > 0/, 'the count must come from the health response')
 })

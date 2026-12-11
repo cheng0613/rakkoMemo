@@ -73,18 +73,17 @@ async function poll() {
     // programmatic entry point.
     state.targets = health.harnesses.filter((h) => h.ok).map((h) => h.id)
     $('scan').textContent = `扫描于 ${new Date(data.lastScanAt).toLocaleTimeString()}`
-    // The toggle carries the count, because the rows it hides are where a broken
-    // source used to be visible. Without this, closing them would mean a harness
-    // that failed to parse became invisible instead of merely out of the way.
+    // The settings button carries the failure count now that the source rows live
+    // inside it. Without this, a harness that stopped parsing would be invisible
+    // unless someone opened the screen - which is the last thing a healthy-looking
+    // header should be able to hide.
     const bad = health.harnesses.filter((h) => !h.ok).length
-    const good = health.harnesses.length - bad
-    const toggle = $('sources-toggle')
-    toggle.textContent = bad > 0 ? `来源 ${good}/${health.harnesses.length} ⚠` : `来源 ${good}`
-    toggle.classList.toggle('warn', bad > 0)
-    toggle.title = bad > 0
+    const settingsButton = $('settings-open')
+    settingsButton.textContent = bad > 0 ? `设置 · ${bad} 个来源读不到` : '设置'
+    settingsButton.classList.toggle('warn', bad > 0)
+    settingsButton.title = bad > 0
       ? `${bad} 个来源不可读：${health.harnesses.filter((h) => !h.ok).map((h) => h.id).join(', ')}`
-      : '所有来源都可读'
-    renderHarnesses()
+      : '来源、目标能力、模型与存储'
     // Rebuilding the list means re-creating ~5700 DOM nodes and letting the
     // browser lay them out again. On a quiet machine the sessions do not change
     // between polls, so most of that work produced an identical result - it was
@@ -98,23 +97,9 @@ async function poll() {
     }
     // Client discovery is slower than the session poll, so it is fetched
     // separately and its failure must not break the dashboard.
-    loadClients()
   } catch (err) {
     $('scan').textContent = `错误: ${err.message}`
   }
-}
-
-async function loadClients() {
-  try {
-    const data = await getJson('/api/clients')
-    state.clients = data.clients || []
-  } catch {
-    state.clients = []
-  }
-  // Only painted when the section is open. The client scan shells out to the OS
-  // and probes ports, and rebuilding its chips for a hidden section is work no
-  // one sees - `setSourcesOpen` renders on open instead.
-  if (!$('sources').hidden) renderClients()
 }
 
 /**
@@ -123,70 +108,6 @@ async function loadClients() {
  * A client that is listening but has no manifest is the most useful thing this
  * panel can show: it is an agent whose sessions are invisible to us.
  */
-function renderClients() {
-  const el = $('clients')
-  if (!el) return
-  el.textContent = ''
-  const clients = state.clients || []
-  if (clients.length === 0) return
-
-  const head = text(`客户端 ${clients.length}`)
-  head.className = 'clients-head'
-  el.append(head)
-
-  for (const client of clients) {
-    const chip = document.createElement('div')
-    chip.className = `chip ${client.readable ? 'ok' : 'miss'}`
-
-    const ports = (client.probes || []).map((p) => `:${p.port}`).join(' ')
-    chip.title = [
-      `${client.label} v${client.version || '?'} (pid ${client.pid})`,
-      client.path || '',
-      '',
-      ...(client.probes || []).map((p) => `:${p.port} → ${p.status ?? '---'} ${p.note}`),
-      '',
-      client.readable ? `可读，${client.sessions} 个会话` : 'rakko-memo 无法读取它的会话',
-    ]
-      .filter(Boolean)
-      .join('\n')
-
-    chip.append(dot(), text(client.label), text(` ${ports}`))
-    chip.querySelector('span:last-child').className = 'count'
-    if (!client.readable) {
-      const why = text('不可读')
-      why.className = 'why'
-      chip.append(why)
-    }
-    el.append(chip)
-  }
-}
-
-function renderHarnesses() {
-  const el = $('harnesses')
-  el.textContent = ''
-  for (const harness of state.harnesses) {
-    const chip = document.createElement('div')
-    chip.className = `chip ${harness.ok ? 'ok' : 'miss'}${
-      state.hiddenHarnesses.has(harness.id) ? ' off' : ''
-    }`
-    chip.title = harness.paths.join('\n') + (harness.notes ? `\n\n${harness.notes}` : '')
-    chip.append(dot(), text(harness.name), text(` ${harness.sessions}`))
-    chip.querySelector('span:last-child').className = 'count'
-    if (!harness.ok) {
-      const why = text(harness.error || '不可读')
-      why.className = 'why'
-      chip.append(why)
-    }
-    chip.onclick = () => {
-      if (state.hiddenHarnesses.has(harness.id)) state.hiddenHarnesses.delete(harness.id)
-      else state.hiddenHarnesses.add(harness.id)
-      renderHarnesses()
-      renderSessions()
-    }
-    el.append(chip)
-  }
-}
-
 /**
  * Did anything the list actually shows change since the last render?
  *
@@ -214,6 +135,9 @@ function sessionsChanged(next) {
     // even when the state itself has not moved.
     if (a.status?.unanswered !== b.status?.unanswered) return true
     if (a.status?.interrupted !== b.status?.interrupted) return true
+    // The turn count is shown only for a duplicated title, but it is still read by
+    // the row, so a session that grew must repaint even when nothing else moved.
+    if (a.turnCount !== b.turnCount) return true
     if (a.updatedAt !== b.updatedAt) return true
   }
   return false
@@ -256,6 +180,15 @@ function renderSessions() {
     el.replaceChildren(li)
     return
   }
+
+  // Which titles repeat, so a row can show what distinguishes it.
+  //
+  // On this machine four sessions are all called `rakkoMemo`, and the row showed
+  // only `27s / 6m / 1h / 1p` - times, which are the least useful difference between
+  // two sessions of the same project. Turn counts differ by an order of magnitude
+  // (400 turns versus 2), so they are shown when the title alone is ambiguous.
+  const titleCounts = new Map()
+  for (const session of visible) titleCounts.set(session.title, (titleCounts.get(session.title) || 0) + 1)
 
   const items = visible.map((session) => {
     const li = document.createElement('li')
@@ -312,6 +245,11 @@ function renderSessions() {
       meter.append(bar)
       meter.title = `${session.contextUsed} / ${session.contextLimit} tokens`
       row2.append(meter, text(`${pct}%`))
+    }
+    // Only when the title is shared: otherwise the turn count is noise next to a
+    // title that already says which session this is.
+    if ((titleCounts.get(session.title) || 0) > 1 && session.turnCount) {
+      row2.append(text(`${session.turnCount} 轮`))
     }
     row2.append(text(ago(session.updatedAt)))
     if (session.cost) row2.append(text(`$${session.cost.toFixed(2)}`))
@@ -1669,32 +1607,6 @@ $('refresh').onclick = async () => {
   await poll()
 }
 
-/**
- * Sources and clients are behind a toggle, not above the list.
- *
- * They were two full-width rows on every launch: a row of session counts and a
- * row of port numbers. Both answer "what is connected", which is a setting - and
- * together they pushed the session list down by 90px, so the first thing visible
- * was debugging output rather than the sessions.
- *
- * They are not removed, because a harness that failed to parse has to be
- * discoverable somewhere. The count on the button is what makes that possible
- * without opening it: a harness that is down shows up as a missing number.
- */
-function setSourcesOpen(open) {
-  const section = $('sources')
-  const toggle = $('sources-toggle')
-  section.hidden = !open
-  section.classList.toggle('on', open)
-  toggle.setAttribute('aria-expanded', String(open))
-  if (open) {
-    renderHarnesses()
-    renderClients()
-  }
-}
-
-$('sources-toggle').onclick = () => setSourcesOpen($('sources').hidden)
-setSourcesOpen(false)
 
 buildFilters()
 renderWelcome()
@@ -2300,6 +2212,25 @@ function renderSettings(data) {
       status: h.ok ? '已连接' : '不可读',
       tone: h.ok ? 'ok' : 'warn',
     })
+  }
+
+  // Listening clients. An agent that is running but has no manifest is the one thing
+  // this tool cannot read, and it is worth saying so next to the sources for the same
+  // reason: both answer "what is being read here".
+  if ((data.clients || []).length > 0) {
+    const clients = section(
+      '正在运行的客户端',
+      '能连上的 Agent 进程。标了「不可读」的表示 rakko-memo 没有它的 manifest，看不到它的会话。',
+    )
+    for (const client of data.clients) {
+      const ports = (client.probes || []).map((p) => `:${p.port}`).join(' ')
+      row(clients, {
+        name: client.label,
+        detail: client.readable ? `${client.sessions} 个会话 · ${ports}` : `没有 manifest · ${ports}`,
+        status: client.readable ? '可读' : '不可读',
+        tone: client.readable ? 'ok' : 'warn',
+      })
+    }
   }
 
   // Targets. This is the section that answers "why did it ask me to paste".

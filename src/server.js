@@ -103,7 +103,16 @@ export function createServer(store) {
           // is deliberate: it holds an API key, and a web form writing to it would
           // put a credential behind a click.
           const archive = archiveReport(store.config)
+          // Clients live here now rather than behind their own button. A client that
+          // is listening but has no manifest is an agent whose sessions are
+          // invisible, which is a source problem - the same question the rest of
+          // this screen answers.
+          if (!store.clientScanAt || Date.now() - store.clientScanAt > 30000) {
+            await store.refreshClients()
+          }
           return send(res, 200, {
+            clients: store.clients || [],
+            clientError: store.clientError,
             harnesses: store.harnessStatus(),
             targets: targetCapabilities(store.config),
             summarizer: summarizerReady(store.config),
