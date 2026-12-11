@@ -298,9 +298,11 @@ Cindy 能读文件，所以**它可以读 wiki**——只是不会自己知道 w
 全量归档 + 精简投递 + 按需查询（`relay_search` / `relay_archive`）的设计决策、
 实现顺序与已知缺陷见 [docs/ARCHIVE-QUERY-PLAN.md](docs/ARCHIVE-QUERY-PLAN.md)。
 
-**进度**：第 1 步（全量归档）、第 3 步（MCP 查询工具）已完成；第 2 步（交接包瘦身）、
-第 4 步（`relay_wiki` section 参数）未实现。已知两个缺陷记录在该文档里：
-跨会话不累积（同项目多会话只转最后一个）、无关内容会被备份。
+下一步方向是**A 发布会话、B 订阅**，取代现在"B 从 A 拉"的模型。计划、
+依赖顺序与三条已定设计决定见 [docs/PUBLISH-SUBSCRIBE-PLAN.md](docs/PUBLISH-SUBSCRIBE-PLAN.md)。
+
+当前状态：归档 / wiki / 按需查询 / 会话库 / 归档统计均已实现；
+**发布与订阅尚未开始**。
 
 ## 按需查询
 
@@ -311,6 +313,7 @@ MCP 提供三个归档工具，让接手 Agent **查**而不是一口气读全�
 | `relay_archive_list` | 有哪些会话被归档、turn 数、附件名 |
 | `relay_search` | 关键词检索，返回**片段** + turn 定位 |
 | `relay_archive` | 读某会话的原始转录，可指定 turn 窗口 |
+| `relay_session` | 某会话在归档 / 压缩 / wiki / 转接四层里各到什么状态，哪些已失效 |
 
 检索是**关键词 + 片段定位**，刻意不用 embedding：无新依赖、无 provider 成本、
 离线可用——而额度耗尽正是这个功能要服务的场景。已知局限是同义词
@@ -318,6 +321,96 @@ MCP 提供三个归档工具，让接手 Agent **查**而不是一口气读全�
 
 `relay_archive_list` 不是附属品：归档只在 handoff 时写入，没有它 Agent 无从得知
 哪些 session id 存在。
+
+## 会话对象视图
+
+`src/session-view.js` 回答一个此前没有地方能答的问题：**这个会话现在到哪一层了。**
+
+一个会话会经过几个各自独立建立的层，而每层都不知道其余几层存在：
+
+| 层 | 在哪里 | 回答什么 |
+| --- | --- | --- |
+| `archive` | `archive/<harness>/<id>.jsonl` | 有没有逐字转录，多少轮 |
+| `compressed` | `compressed/<harness>/<id>.json` | 有没有分层摘要，**是否已过期** |
+| `wiki` | `wiki/projects/<slug>.md` | 项目页是否存在，是否**真的提到**这个会话 |
+| `transferred` | `transfers.json` | 有没有发出过，发给谁、哪一档 |
+
+`stage` 取**可用的最远一层**，不是「存在的最远一层」：一份从旧转录压缩出来的缓存
+会标成 `stale`，且**不**把 stage 推进到 `compressed` —— 否则读者会以为有可用的摘要。
+
+三条刻意约束：
+
+- **只读**。它只组合磁盘上已经有的事实，从不压缩、不写盘。测试会对目录做前后快照，
+  必须逐字节一致。一个能修改被描述对象的视图，就是第五个真相源。
+- **缺失的层也列出来**。「没有归档」和「未提及」是不同的信息：前者说明这个会话
+  搜不到、也无法带全量历史转接。
+- **归档里存在、store 已忘记的会话也会列**。Harness 删掉或 compact 掉的会话恰恰是
+  归档存在的理由，只从 store 列举会把最该保留的记录藏起来。
+
+用法：`GET /api/session-view[?key=harness:id]`（面板详情页的 `layer` 行），
+或 MCP 的 `relay_session`。列表默认只显示 40 条（`limit` / `touched=true` 可调），
+因为一台机器上几百个从未处理过的会话会把读者上下文吃光，而总数在首行已经说明了。
+
+## 原文优先读归档
+
+`GET /api/session` 现在先读**归档**，归档不存在时才回退到源 Harness 数据库。
+
+理由：归档是我们自己的副本，源数据库是别人的只读镜像。Harness 清理或 compact 会话后，
+面板不应该突然只能看到一半的对话——显示的应该是 B 读到的同一份。响应里的
+`transcriptSource`（`archive` / `live`）说明这份是哪一份，因为它决定「能不能信任它」：
+`archive` 是可核查的完整副本，`live` 是随时会变的镜像。
+
+## 两层 wiki
+
+wiki 现在有两层，回答两个不同的问题：
+
+| 页 | 位置 | 回答 | 数据源 |
+| --- | --- | --- | --- |
+| 项目页 | `wiki/projects/<slug>.md` | 「这个项目是什么」跨会话累积 | handoff 摘要 + 决策抽取 |
+| 会话页 | `wiki/sessions/pages/<harness>_<id>.md` | 「这一次对话说了什么」 | **压缩缓存**（不额外调模型） |
+
+**为什么必须是两层**：项目页是「摘要的摘要」，必然丢掉会话级细节；只有项目页时，
+一个项目的 5 个会话只能读到一个，其余 4 个除了翻归档无路可读。会话页补的就是这个。
+
+会话页的几条规则：
+
+- **每段都标原始轮次**（`## 第 1–12 轮`），所以每条结论都能用 `relay_archive` 核对
+- **压缩失败的片段会写出来**，不静默省略——缺一段的页读起来像它覆盖了全部
+- **没有压缩就不写页**。空页比没页更坏：它看起来像「处理过了，但什么也没有」
+- **页首声明它描述的是会话当时**，不是代码现状
+- 红笔在写盘前完成，与交接包同一路径
+
+项目页多了一节 `## 会话页`，链接到同项目的每一会话页，当前这次排第一。
+链接从**文件里的 `project:` 字段**反查，所以手删一页它就从列表消失。
+
+`relay_wiki` 新增两个参数：
+
+```
+relay_wiki(project="...", section="未完成")   ← 只要一节，不是整页
+relay_wiki(session="cindy:75ba7d5e")          ← 直接读会话页
+relay_wiki(session="...", section="总览")      ← 两者可组合
+```
+
+找错节名时返回**现有节名列表**而不是空字符串：空结果读起来像「这页没说这件事」。
+
+## 选段送入 Agent
+
+除了整会话转接，还可以**只选一段**作为上下文：
+
+| 来源 | 怎么选 | 适合什么 |
+| --- | --- | --- |
+| 转录文本 | 选中文字 → 浮出的「+ 加入上下文」 | 报错原文、命令、一句决策 |
+| 导图分支 | 工具栏「选分支」后点节点（或 Alt+点击） | 一整条思路；导图是摘要结构 |
+
+两者进入右下角的**选取篮**，可加一句说明、选目标，然后送出。
+
+走的是与交接包**同一个** `inject` 通道（`POST /api/send-selection`），所以「怎么到达目标」
+只有一个答案。区别在载荷：交接包是一个会话的完整故事，选区只是几段摘录，而且**第一行就
+声明它不是完整包**，否则接手方会以为它就是全部而停止查找。
+
+每条摘录都带**来源会话与轮次**；没有来源的会被丢弃而不是裸渲染——无法核查的摘录
+正是本项目要避免的东西。送出后每个参与的会话都记一条台账（`tier` 为 `selection:*`），
+所以「这个会话发过没有」仍然只有一个答案。送达失败不记台账。
 
 ## 归档
 
@@ -341,6 +434,118 @@ MCP 提供三个归档工具，让接手 Agent **查**而不是一口气读全�
 
 体积上限是**软的**：转录 200 MB、blob 2 GB，超过只提醒，**从不自动删除**。
 自动删档会让归档失去意义——用户未必知道哪些会话重要。
+
+### 查看归档实际占用了多少
+
+```bash
+rakko-memo archive          # 人读
+rakko-memo archive --json   # 脚本
+```
+
+报告每个会话的大小与轮数（最大的排前），以及**没有任何归档引用的附件**。
+
+孤儿附件只能扫全部归档才找得出来：blob 是内容寻址的，同一张图可能被多个会话引用，
+所以「没人引用」不是一个会话能回答的问题。实测两个真实会话：7193 轮、转录 9.8 MB、
+附件 103 个 8.4 MB、0 孤儿。
+
+**孤儿只报告，不删除**。一个孤儿意味着它的归档被手改过，删掉它就是删掉某个
+现在没人看得见已经缺失的附件的唯一副本。
+
+## 会话库视图
+
+面板顶部的「会话库」回答「我有哪些会话」，而不是「现在在跑什么」。
+数据源是 `/api/library`，它把 **store 里的活会话** 与 **只在归档里的孤儿会话** 合并：
+
+- 源 Harness 已删除或 compact 掉的会话**也在列**，并标「源已不存在」——
+  那正是归档存在的理由，从活会话列举会把最该保留的记录藏起来
+- 每行列出层级与证据：归档多少轮、压缩几层（失效会标出）、wiki、转给谁
+- 顶部的计数可直接点选筛选（已归档 / 源已不存在 / 已压缩 / 有 wiki / 已转接）
+
+## 安装 MCP（否则 Agent 永远调不到这些工具）
+
+```bash
+rakko-memo install-mcp --dry-run   # 先看会改哪些文件
+rakko-memo install-mcp             # 写入
+```
+
+**这是必须的一步，不是可选项。** 所有 `relay_*` 工具都只经 MCP 可达。没装的话，
+工具存在而任何 Agent 都不知道——这个失败看起来和「工具坏了」一模一样，因为 Agent
+只是从来没调用过。
+
+已识别的配置位置：
+
+| Agent | 文件 | server 表 |
+| --- | --- | --- |
+| Claude Code | `~/.claude.json`、`~/.claude/mcp.json` | `mcpServers` |
+| OpenCode | `~/.config/opencode/opencode.json` | `mcp` |
+| CodeBuddy | `~/.codebuddy/mcp.json` | `mcpServers` |
+| Cursor | `~/.cursor/mcp.json` | `mcpServers` |
+
+### 写错位置不会报错
+
+三种 shape 并存（`mcpServers` / `mcp` / `mcp.servers`）。**写错位置会解析成功、被忽略、
+且不报任何错**——这是能选到的最坏结果。
+
+所以每个文件按**它自己已有的表**分类，写回它被读出来的同一个键路径。
+没有可识别表时：
+
+- 文件带 `$schema: https://opencode.ai/config.json` → 在 `mcp` 下新建（**这是文件自己声明的事实，不是猜**）
+- 否则**拒绝并报告**，不改写
+
+非有效 JSON 的文件一律不动。写入是原子的，因为半写的 Agent 配置比没装更糟。
+
+安装是幂等的：第二次运行不会重写任何文件。命令用**绝对 node 路径**，
+因为从 GUI 启动的 Agent 的 PATH 未必包含你安装本工具时用的那个 node。
+
+## 发布会话与订阅
+
+「B 从 A 拉」已经改成 **「A 发布，B 订阅」**。
+
+| | B 勾选（旧） | A 发布（新） |
+| --- | --- | --- |
+| 谁决定 | B 想读什么 | **A 决定公开哪一条** |
+| 权限方向 | B 能翻 A 的所有会话 | A 只交出它选择的那一个 |
+| 关系生命周期 | B 的兴趣 | A 的任务存在期间 |
+
+```bash
+rakko-memo publish --key cindy:abc123 --note "UI 重构，可以接手"
+rakko-memo published          # 本机任何 Agent 可读的会话
+rakko-memo unpublish --key cindy:abc123
+```
+
+产物是**订阅源 + 镜像**：
+
+```
+~/.rakko-memo/published/
+├── index.json                       ← B 只需读这一个文件
+└── <harness>_<id>/
+    ├── meta.json                    标题、发布者、轮数、源是否还在
+    ├── digest.md                    给只能读文件的 Agent
+    └── archive/<harness>/<id>.jsonl 镜像，随会话增长而追加
+```
+
+面板上也能发布：会话库里每行有「发布 / 取消发布」，顶部有「已发布」筛选。
+发布前会二次确认，提示语里写明**本机任何 Agent 可读**且**已读的收不回来**。
+
+MCP 侧（能调工具的 Agent）：
+
+```
+relay_subscribed_list()
+relay_subscribed_read(key, since?, limit?)   ← 读后更新 cursor，下次续读
+relay_publish(action, key?, note?)
+```
+
+三条必须知道的语义：
+
+- **广播**：发布即本机任何 Agent 可读。没有「只给某个 B」的定向权限——那需要维护
+  「谁能读什么」的状态，本机单人使用只增加出错面。UI/MCP 都明说「任何本机 Agent 可读」。
+- **撤销不彻底**：`unpublish` 让之后的读者看不到，但已经读到内容的收不回。transcript
+  保留在盘上——「已撤销」不等于「从未存在」。
+- **源消失后镜像变唯一副本**：镜像循环**只轮询已发布**的会话（不是全部 574 个）。
+  源被删或 compact 后标记 `sourceGone`，并明确告诉读者**不要指望回去查原文**。
+
+**读不到 ≠ 不存在**：harness 抛异常（`database is locked`）只算本轮失败，下一轮重试；
+只有源明确消失才标 `sourceGone`。把临时故障当成永久状态，会让活着的会话被永久停止镜像。
 
 ## 归一化模型
 
@@ -465,6 +670,13 @@ src/
   store.js      只读镜像与缓存
   config.js     relay.config.json 加载与合并
   packet.js     交接包生成（LLM 摘要 + 确定性兜底）
+  session-view.js  会话在归档 / 压缩 / wiki / 转接各层的只读状态
+  session-page.js  会话页：把压缩结果渲染成可读的 Markdown
+  selection.js  选段：把勾选的文本/分支组装成上下文块
+  archive-stats.js  归档统计：每个会话占多少、哪些附件是孤儿
+  publish.js    发布会话：订阅源、镜像、cursor
+  mirror.js     镜像循环：只轮询已发布的会话
+  mcp-install.js 把 MCP server 注册进各 Agent 配置（多 shape 识别）
   summarizer.js 摘要 provider 链（多 provider 故障转移）
   inject.js     三档注入器
   server.js     HTTP API + 静态面板
@@ -479,10 +691,24 @@ test/        单元 + 针对本机真实数据的集成测试
 - [x] 交接包生成（LLM 摘要 + 确定性兜底）
 - [x] 注入器三档
 - [x] Electron 壳：托盘常驻 + 全局热键 Ctrl+Alt+J
+- [x] 交接包累积成项目级 Wiki，让后一个会话能读到前一个的结论
+- [x] 跨会话聚合为项目简报（`src/aggregate.js`）与分层压缩（`src/compress.js`）
+- [x] 批量转接界面与转接台账（`src/transfers.js`）
+- [x] 全量归档（`src/archive.js`）与按需查询（`relay_search` / `relay_archive`）
+- [x] 会话对象视图：一个会话到哪一层了（`src/session-view.js`）
+- [x] 原文优先读归档（面板与 B 读到同一份）
+- [x] 两层 wiki：会话页 + 项目页各自存在（`src/session-page.js`）
+- [x] `relay_wiki(section)` 与按会话读取
+- [x] 选段送入 Agent：文本片段 + 导图分支（`src/selection.js`）
+- [x] 会话库视图：活会话 + 归档孤儿会话（`/api/library`）
+- [x] 归档统计与孤儿检测（`rakko-memo archive`）
+- [x] 归档改为追加式写入（`src/archive.js`）
+- [x] A 发布 / B 订阅（`src/publish.js` + `src/mirror.js`）
+- [x] `install-mcp`：把 MCP 装进各 Agent 配置（自动识别三种 shape）
+- [x] 面板上的发布状态（第 4 步）
 - [ ] 填 `relay.config.json` 的 key 后验证 LLM 摘要质量
 - [ ] B 档 CLI 注入实测（需你提供 claude / codex 可执行文件路径）
 - [ ] Codex manifest（等本机产生会话后验证）
-- [ ] 交接包累积成项目级 Wiki，让后一个会话能读到前一个的结论
 
 ## 改名与迁移
 
