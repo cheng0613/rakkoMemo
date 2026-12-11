@@ -14,6 +14,9 @@ import { Summarizer } from '../src/summarizer.js'
 import { inject, resolveBin } from '../src/inject.js'
 import { writeWiki, readWiki, projectFacts } from '../src/wiki.js'
 import { writeArchive, readArchive, archiveSize, transcriptPath } from '../src/archive.js'
+import { archiveReport, renderArchiveReport } from '../src/archive-stats.js'
+import { publish, unpublish, buildFeed, publishRoot, feedPath, publishedTranscriptPath } from '../src/publish.js'
+import { installMcp, renderInstall, serverEntry } from '../src/mcp-install.js'
 import { recordTransfer } from '../src/transfers.js'
 import { buildProjectBrief, overviewSource } from '../src/aggregate.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from '../src/warm.js'
@@ -48,6 +51,16 @@ if (command === 'doctor') {
   await verify(options)
 } else if (command === 'wiki') {
   await wiki(options)
+} else if (command === 'archive') {
+  archive(options)
+} else if (command === 'publish') {
+  await publishCommand(options)
+} else if (command === 'unpublish') {
+  unpublishCommand(options)
+} else if (command === 'published') {
+  publishedCommand(options)
+} else if (command === 'install-mcp') {
+  installMcpCommand(options)
 } else if (command === 'clients') {
   await clients(options)
 } else if (command === 'serve') {
@@ -390,20 +403,12 @@ async function handoff(opts) {
     return
   }
 
-  // The wiki is written before injection: it is the delivery channel that
-  // works even when the target has no programmatic entry point, so it must not
-  // depend on the injection succeeding.
-  const wiki = writeWiki({ session, turns, summary: packet.summary, packet, config })
-  console.log(`\nwiki     ${wiki.indexFile}`)
-  console.log(`         project page ${wiki.projectFile}`)
-  if (wiki.redactions > 0) {
-    console.log(`         redacted ${wiki.redactions} credential(s): ${wiki.redactedKinds.join(', ')}`)
-  }
-
-  // The archive is also written before injection, for a stronger reason: the
-  // source session may be compacted or deleted at any moment, and the transcript
-  // exists nowhere else. Injection failing is recoverable; losing the transcript
-  // is not.
+  // The archive goes first, and for a stronger reason than injection: the source
+  // session may be compacted or deleted at any moment, and the transcript exists
+  // nowhere else. Injection failing is recoverable; losing the transcript is not.
+  //
+  // Writing it before the wiki also lets the compression cache bind to the archive
+  // it was built from - a cache with no anchor is one the reader cannot validate.
   // The manifest is the only place that knows how this harness names and shards
   // its own blob store, so the archive is handed that declaration rather than
   // guessing a layout per harness.
@@ -414,7 +419,18 @@ async function handoff(opts) {
     blobStore: entry.manifest?.messages?.attachments?.blobStore ?? null,
   })
   console.log(`\narchive  ${archive.file}`)
-  console.log(`         ${archive.turns} turns, ${(archive.bytes / 1024).toFixed(1)} KB`)
+  // Says how much was newly written, not the total. Reporting "4034 turns" on an
+  // append that wrote 5 of them reads as if the whole session was transcribed
+  // again, which is exactly what this stopped doing.
+  const wrote = archive.rewritten
+    ? `${archive.turns} turns rewritten`
+    : archive.appended > 0
+      ? `${archive.appended} new turn(s) appended, ${archive.turns} total`
+      : `${archive.turns} turns already archived, nothing to write`
+  console.log(`         ${wrote}, ${(archive.fileBytes / 1024).toFixed(1)} KB on disk`)
+  if (archive.truncated) {
+    console.log(`         ⚠ source is shorter than the archive - rewritten as a compacted session`)
+  }
   if (archive.blobs.length > 0) {
     console.log(`         ${archive.blobs.length} attachment blob(s) saved`)
   }
@@ -423,6 +439,43 @@ async function handoff(opts) {
   }
   const size = archiveSize(config)
   for (const warning of size.warnings) console.log(`         ⚠ ${warning}`)
+
+  // The wiki is written before injection: it is the delivery channel that
+  // works even when the target has no programmatic entry point, so it must not
+  // depend on the injection succeeding.
+  //
+  // A session page is rendered from the compression layers, which are the same
+  // layers the project brief was built from. Compressing again here would be a
+  // second model run over the same transcript, so they are read from the cache
+  // when present and computed once when not.
+  let compression = null
+  if (summarizer.available && !opts['no-summary']) {
+    try {
+      let archiveStat = null
+      try {
+        archiveStat = fs.statSync(archive.file)
+      } catch {
+        archiveStat = null
+      }
+      compression = readCompressed(config, session, archiveStat, session.updatedAt ?? null)
+      if (!compression) {
+        compression = await compressSession({ turns: fullTurns, summarizer, config })
+        writeCompressed(config, session, compression, archiveStat, session.updatedAt ?? null)
+      }
+    } catch (err) {
+      // A session page is an addition; failing to build it must not stop the
+      // handoff, which is what the user asked for.
+      console.log(`session page skipped: ${err.message}`)
+      compression = null
+    }
+  }
+  const wiki = writeWiki({ session, turns, summary: packet.summary, packet, config, compression })
+  console.log(`\nwiki     ${wiki.indexFile}`)
+  console.log(`         project page ${wiki.projectFile}`)
+  if (wiki.sessionPage) console.log(`         session page ${wiki.sessionPage}`)
+  if (wiki.redactions > 0) {
+    console.log(`         redacted ${wiki.redactions} credential(s): ${wiki.redactedKinds.join(', ')}`)
+  }
 
   const result = await inject({ target, session, markdown: packet.markdown, config })
   // Record the transfer so the batch screen knows this session has been sent,
@@ -547,6 +600,118 @@ async function wiki(opts) {
   console.log(index)
 }
 
+/**
+ * Register this MCP server with every agent config found on the machine.
+ *   sessionbus install-mcp [--dry-run]
+ *
+ * Without this, the `relay_*` tools exist and no agent knows it - which looks
+ * exactly like the tools being broken, because the agent simply never calls them.
+ */
+function installMcpCommand(opts) {
+  const serverPath = path.join(ROOT, 'apps', 'mcp', 'server.mjs')
+  if (!fs.existsSync(serverPath)) {
+    console.error(`MCP server not found: ${serverPath}`)
+    process.exit(1)
+  }
+  const entry = serverEntry({ serverPath })
+  const dryRun = Boolean(opts['dry-run'])
+  const results = installMcp({ entry, dryRun })
+  console.log(renderInstall(results, { dryRun }))
+  if (!dryRun && results.some((r) => r.action === 'install' || r.action === 'update')) {
+    console.log('\n重启对应 Agent 后生效。')
+  }
+}
+
+/**
+ * Publish one session for another agent to subscribe to.
+ *   sessionbus publish --key <harness>:<id> [--note 文字]
+ *
+ * The mirror is written immediately, so the published copy is usable the moment
+ * this returns - waiting for the background loop would make the command's success
+ * a promise rather than a fact.
+ */
+async function publishCommand(opts) {
+  const key = opts.key
+  if (!key || !key.includes(':')) {
+    console.error('usage: sessionbus publish --key <harness>:<id> [--note 文字]')
+    process.exit(1)
+  }
+  const store = new Store({ config, manifestDir: MANIFEST_DIR }).init()
+  const entry = store.byKey.get(key)
+  if (!entry) {
+    console.error(`unknown session: ${key}`)
+    process.exit(1)
+  }
+  const session = entry.session
+  const turns = store.turnsFor(key, { maxTurns: Infinity }) || []
+  if (turns.length === 0) {
+    // Publishing an empty session would be a publication that says nothing and
+    // looks like it worked.
+    console.error(`${key} has no readable turns; nothing to publish`)
+    process.exit(1)
+  }
+  const result = publish({ session, turns, config, note: opts.note ?? null })
+  console.log(`published ${key}`)
+  console.log(`         ${publishedTranscriptPath(config, session)}`)
+  console.log(`         ${turns.length} turns · 本机任何 Agent 可读`)
+  if (opts.note) console.log(`         note: ${result.meta.note}`)
+}
+
+function unpublishCommand(opts) {
+  const key = opts.key
+  if (!key || !key.includes(':')) {
+    console.error('usage: sessionbus unpublish --key <harness>:<id>')
+    process.exit(1)
+  }
+  const [harness, ...rest] = key.split(':')
+  const result = unpublish(config, { harness, id: rest.join(':') })
+  if (!result.ok) {
+    console.error(`${key}: ${result.error}`)
+    process.exit(1)
+  }
+  console.log(`unpublished ${key}`)
+  console.log('         the transcript stays on disk: a reader that already had the path keeps what it had')
+}
+
+function publishedCommand(opts) {
+  const feed = buildFeed(config)
+  if (opts.json) {
+    console.log(JSON.stringify(feed, null, 2))
+    return
+  }
+  if (feed.published.length === 0) {
+    console.log(`nothing published yet (${publishRoot(config)})`)
+    console.log('run `sessionbus publish --key <harness>:<id>` to expose a session')
+    return
+  }
+  console.log(`published ${feed.published.length} session(s) · 本机任何 Agent 可读\n`)
+  for (const entry of feed.published) {
+    const flags = []
+    if (entry.sourceGone) flags.push('源已不存在（镜像为唯一副本）')
+    if (entry.truncated) flags.push('源会话被压缩，镜像已重写')
+    const suffix = flags.length ? `  [${flags.join(' · ')}]` : ''
+    console.log(`  ${entry.key}  ${entry.turns} 轮  ${entry.publishedAt ?? ''}${suffix}`)
+    if (entry.title) console.log(`    ${String(entry.title).replace(/\s+/g, ' ').slice(0, 60)}`)
+  }
+  console.log(`\nfeed: ${feedPath(config)}`)
+}
+
+/**
+ * Report what is in the archive.
+ *   sessionbus archive [--json]
+ *
+ * Read-only by design: it reports orphans rather than removing them. A command
+ * that deletes is a command someone runs once by mistake and cannot undo.
+ */
+function archive(opts) {
+  const report = archiveReport(config)
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2))
+    return
+  }
+  console.log(renderArchiveReport(report))
+}
+
 function parseArgs(argv) {
   const out = {}
   for (let i = 0; i < argv.length; i += 1) {
@@ -568,6 +733,11 @@ function usage() {
   sessionbus serve [--port N]  dashboard + JSON API (default ${port})
   sessionbus handoff --key <harness>:<id> [--target opencode] [--dry-run]
   sessionbus wiki [--json]     show the cross-harness wiki index
+  sessionbus archive [--json]  what is in the archive: sizes, turns, orphan blobs
+  sessionbus publish --key <harness>:<id> [--note 文字]
+  sessionbus unpublish --key <harness>:<id>
+  sessionbus published [--json]  sessions an agent may subscribe to
+  sessionbus install-mcp [--dry-run]  register the MCP server in every agent config found
   sessionbus clients [--json]  running agent clients: ports, versions, HTTP status
 
 Options:

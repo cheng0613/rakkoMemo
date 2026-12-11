@@ -19,19 +19,19 @@
 // every agent and outlives every session, so an unredacted credential in it
 // becomes a plaintext file on disk.
 
-import { dataDir } from './paths.js'
+import { dataDir, wikiRoot } from './paths.js'
+// Re-exported so every existing `from '../src/wiki.js'` caller keeps working.
+// `paths.js` is where it belongs: it is the one module that resolves the data
+// directory. Keeping it here instead made `session-page.js` import `wiki.js`
+// while `wiki.js` imported `session-page.js` - a cycle with nothing to gain.
+export { wikiRoot }
+
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
 import { projectKey } from './project.js'
-
-/** Where the wiki lives. Never inside a project by default. */
-export function wikiRoot(config) {
-  const dir = config.wiki?.dir
-  if (dir) return path.resolve(dir)
-  return path.join(dataDir(config), 'wiki')
-}
+import { writeSessionPage, sessionPageDir } from './session-page.js'
 
 /**
  * A filesystem-safe, stable slug for a project directory.
@@ -65,7 +65,7 @@ export function projectSlug(cwd) {
  * being readable, and the agent that needs raw history can read the archived
  * session file. What goes in is what the next agent needs to continue work.
  */
-export function renderProjectPage({ session, turns, summary, packet, previous }) {
+export function renderProjectPage({ session, turns, summary, packet, previous, sessionPages = [] }) {
   const body = []
   const slug = projectSlug(session.cwd)
   // `previous` may be a plain string (a direct call with an existing page) or
@@ -141,6 +141,20 @@ export function renderProjectPage({ session, turns, summary, packet, previous })
 
   if (packet?.file) {
     body.push('## 存档', '', `完整交接包: \`${packet.file}\``, '')
+  }
+
+  // The project page is a summary of summaries, so it necessarily drops the
+  // turn-level detail that made each session worth reading. Pointing at the
+  // session pages is what makes that loss recoverable: without this list the
+  // reader has no way to know the other sessions exist.
+  if (sessionPages.length) {
+    body.push('## 会话页', '')
+    body.push('每个会话的压缩详情（总览 + 分段摘要，每段标注原始轮次）单独成页：', '')
+    for (const page of sessionPages) {
+      const label = page.title ? `${page.key} — ${String(page.title).replace(/\s+/g, ' ').trim()}` : page.key
+      body.push(`- [${label}](pages/${page.file})`)
+    }
+    body.push('')
   }
 
   return body.join('\n')
@@ -509,7 +523,7 @@ function truncate(text, max) {
  * Returns what was written plus a redaction report, so the caller can tell the
  * user how many secrets were stripped rather than hiding it.
  */
-export function writeWiki({ session, turns, summary, packet, config }) {
+export function writeWiki({ session, turns, summary, packet, config, compression = null }) {
   const root = wikiRoot(config)
   const slug = projectSlug(session.cwd)
 
@@ -540,7 +554,32 @@ export function writeWiki({ session, turns, summary, packet, config }) {
   const projectFile = path.join(projectsDir, `${slug}.md`)
   const previous = readPreviousPage(projectsDir, projectFile, session.cwd)
 
-  const page = renderProjectPage({ session, turns: safeTurns, summary: safeSummary, packet, previous })
+  // Session pages: one per session, rendered from the compression layers.
+  //
+  // Written here, before the project page, because the project page links to
+  // them and a link to a file that is not there is worse than no link.
+  let sessionPage = null
+  if (compression) {
+    sessionPage = writeSessionPage(config, {
+      session,
+      compressed: compression,
+      archive: { turns: turns.length },
+    })
+  }
+
+  // The project page lists every session page for this project, not only the one
+  // being written now. Accumulation is the point: a reader should see the other
+  // sessions even though this handoff is about one of them.
+  const sessionPages = listSessionPagesForProject(config, session.cwd, session)
+
+  const page = renderProjectPage({
+    session,
+    turns: safeTurns,
+    summary: safeSummary,
+    packet,
+    previous,
+    sessionPages,
+  })
   // The page is written under the current slug. If an older page was adopted
   // from a previous naming scheme, remove it so the project does not appear
   // twice - once with the history and once empty.
@@ -559,10 +598,55 @@ export function writeWiki({ session, turns, summary, packet, config }) {
     root,
     projectFile,
     sessionFile,
+    sessionPage: sessionPage?.file ?? null,
     indexFile,
     redactions: hitCount(hits),
     redactedKinds: [...new Set(hits.map((h) => h.name))],
   }
+}
+
+/**
+ * Session pages whose front matter names this project, newest first.
+ *
+ * Read from the files rather than from a side index for the same reason the rest
+ * of the wiki does: a page deleted by hand must disappear from the list, and a
+ * list that disagrees with the files is how a reader gets sent to nothing.
+ */
+function listSessionPagesForProject(config, cwd, session) {
+  const dir = sessionPageDir(config)
+  let entries = []
+  try {
+    entries = fs.readdirSync(dir).filter((f) => f.endsWith('.md'))
+  } catch {
+    return []
+  }
+  const wanted = cwd ? projectKey(cwd) : null
+  const out = []
+  for (const entry of entries) {
+    const file = path.join(dir, entry)
+    let text
+    try {
+      text = fs.readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    const stored = /^project:\s*(.+)$/m.exec(text)?.[1]?.trim()
+    const harness = /^harness:\s*(.+)$/m.exec(text)?.[1]?.trim()
+    const id = /^session:\s*(.+)$/m.exec(text)?.[1]?.trim()
+    const title = /^title:\s*(.+)$/m.exec(text)?.[1]?.trim()
+    // A page with no project field cannot be attributed, so it is left out
+    // rather than guessed into this project.
+    if (!stored || !wanted || projectKey(stored) !== wanted) continue
+    out.push({
+      file: entry,
+      key: `${harness ?? '?'}:${id ?? '?'}`,
+      title: title ? title.replace(/^"|"$/g, '') : null,
+      // The session being written now sorts first: this page is about it.
+      current: harness === session.harness && id === session.id,
+    })
+  }
+  out.sort((a, b) => Number(b.current) - Number(a.current))
+  return out
 }
 
 function safeId(id) {

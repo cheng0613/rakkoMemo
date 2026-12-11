@@ -35,6 +35,62 @@ export function blobDir(config) {
 }
 
 /**
+ * Where the archive remembers how much of a session it already holds.
+ *
+ * Kept beside the transcript rather than in its header line, because the header
+ * is read by code that predates this and changing its shape would mean auditing
+ * every reader. A sidecar that only the writer uses can be added and ignored.
+ */
+export function archiveStatePath(config, session) {
+  return path.join(archiveRoot(config), safeSegment(session.harness), `${safeSegment(session.id)}.state.json`)
+}
+
+/** What the archive believes it has written. Null when it has never written. */
+function readArchiveState(config, session) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(archiveStatePath(config, session), 'utf8'))
+    if (parsed && Number.isInteger(parsed.turns)) return parsed
+  } catch {
+    /* absent or unreadable: treat as never written */
+  }
+  return null
+}
+
+/**
+ * Record progress AFTER the bytes are on disk.
+ *
+ * The order matters and is not interchangeable: writing the state first means a
+ * crash between the two leaves a state claiming turns the transcript does not
+ * contain - so the next run would skip exactly the turns that were lost.
+ */
+function writeArchiveState(config, session, state) {
+  const file = archiveStatePath(config, session)
+  const tmp = `${file}.${process.pid}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(state), 'utf8')
+  fs.renameSync(tmp, file)
+}
+
+/**
+ * How many turns an archive file holds, for when no state file exists.
+ *
+ * Counts `type: "turn"` lines without parsing them: a 5 MB transcript is 4000
+ * lines of tool output, and this only needs the count.
+ */
+function countArchivedTurns(file) {
+  let text
+  try {
+    text = fs.readFileSync(file, 'utf8')
+  } catch {
+    return 0
+  }
+  let count = 0
+  for (const line of text.split('\n')) {
+    if (line.startsWith('{"type":"turn"')) count += 1
+  }
+  return count
+}
+
+/**
  * Write a session's transcript and its attachments to the archive.
  *
  * Every string passes through `redactDeep` before it reaches the disk, so "the
@@ -42,7 +98,14 @@ export function blobDir(config) {
  * than a property of the input. Attachment payloads are redacted too: a
  * screenshot of a terminal can contain a key just as easily as prose can.
  *
- * @returns {{file: string, turns: number, blobs: string[], redactions: number, bytes: number}}
+ * **Appends when it can, rewrites when it must.** Re-archiving a 4000-turn
+ * session used to rewrite all five megabytes; now only the new turns are written.
+ * That is what makes a continuously updated archive possible at all - a rewrite
+ * interrupted halfway leaves a truncated file, and a truncated archive reads as a
+ * session that lost half its conversation.
+ *
+ * @returns {{file: string, turns: number, appended: number, rewritten: boolean,
+ *   truncated: boolean, blobs: string[], redactions: number, bytes: number}}
  */
 export function writeArchive({ session, turns, config, blobStore = null, env = process.env }) {
   const file = transcriptPath(config, session)
@@ -52,25 +115,54 @@ export function writeArchive({ session, turns, config, blobStore = null, env = p
   const blobs = []
   const lines = []
 
+  // How much of this session is already archived, and whether that record is
+  // still a prefix of what the source now reports.
+  //
+  // Three cases, and only the middle one may append:
+  //   1. nothing archived          -> write the whole thing
+  //   2. source has >= what we have -> write only turns[written..]
+  //   3. source has FEWER turns     -> the session was compacted or replaced;
+  //      appending here would splice the new content onto the tail of the old and
+  //      produce a conversation that never existed anywhere. Rewrite instead.
+  const state = readArchiveState(config, session)
+  // Without a state file, count what is actually on disk. An archive written
+  // before this file existed would otherwise be treated as empty, and every
+  // re-archive would rewrite it - which is the behaviour we are removing. Counting
+  // costs one read of the file, and only on the first run after this change.
+  const have = fs.existsSync(file) ? (state?.turns ?? countArchivedTurns(file)) : 0
+  const compacted = have > 0 && turns.length < have
+  const canAppend = have > 0 && !compacted && turns.length >= have
+  const startAt = canAppend ? have : 0
+
   // A header line carrying session metadata. Without it a search cannot filter
   // by project, because cwd is a property of the session and not of any turn -
   // and a `project` filter that silently matched turn text instead would return
   // wrong results rather than an error.
-  lines.push(
-    JSON.stringify({
-      type: 'header',
-      harness: session.harness,
-      id: session.id,
-      title: session.title ? redactDeep(session.title, hits) : null,
-      cwd: session.cwd ? redactDeep(session.cwd, hits) : null,
-      model: session.model ?? null,
-      engine: session.engine ?? null,
-      archivedAt: new Date().toISOString(),
-      turns: turns.length,
-    }),
-  )
+  //
+  // Appending skips the header: the file already has one, and a second would make
+  // every reader that counts lines wrong.
+  if (!canAppend) {
+    lines.push(
+      JSON.stringify({
+        type: 'header',
+        harness: session.harness,
+        id: session.id,
+        title: session.title ? redactDeep(session.title, hits) : null,
+        cwd: session.cwd ? redactDeep(session.cwd, hits) : null,
+        model: session.model ?? null,
+        engine: session.engine ?? null,
+        archivedAt: new Date().toISOString(),
+        turns: turns.length,
+        // Only present when it is true. A `truncated: false` on every archive
+        // would be noise, and the absence of the field then means "not truncated"
+        // rather than "unknown".
+        ...(compacted ? { truncated: true, replacedTurns: have } : {}),
+      }),
+    )
+  }
 
   for (const [index, turn] of turns.entries()) {
+    if (index < startAt) continue
     const parts = []
     for (const part of turn.parts) {
       if (part.kind === 'attachment') {
@@ -98,14 +190,46 @@ export function writeArchive({ session, turns, config, blobStore = null, env = p
   }
 
   const body = lines.length ? `${lines.join('\n')}\n` : ''
-  fs.writeFileSync(file, body, 'utf8')
+  if (canAppend) {
+    // Append, not write: the bytes already on disk stay exactly as they were. A
+    // crash here loses the tail of one append, never any earlier turn.
+    if (body) fs.appendFileSync(file, body, 'utf8')
+  } else {
+    fs.writeFileSync(file, body, 'utf8')
+  }
+
+  // State last. If the process dies between the write and this, the next run sees
+  // fewer turns recorded than are on disk and simply writes them again - a
+  // duplicate is recoverable, a skipped turn is not.
+  writeArchiveState(config, session, {
+    turns: turns.length,
+    lastAt: turns[turns.length - 1]?.at ?? null,
+    truncated: compacted ? true : Boolean(state?.truncated && !compacted),
+    updatedAt: new Date().toISOString(),
+  })
 
   return {
     file,
     turns: turns.length,
+    appended: turns.length - startAt,
+    rewritten: !canAppend,
+    truncated: compacted,
     blobs,
     redactions: hitCount(hits),
+    // `bytes` is what this call wrote; `fileBytes` is the whole archive now. They
+    // differ once appending: a call that added 5 turns writes a few KB but the
+    // archive is still megabytes, and reporting the former as "the archive size"
+    // made an unchanged archive read as 0.0 KB.
     bytes: Buffer.byteLength(body, 'utf8'),
+    fileBytes: statSize(file),
+  }
+}
+
+function statSize(file) {
+  try {
+    return fs.statSync(file).size
+  } catch {
+    return 0
   }
 }
 

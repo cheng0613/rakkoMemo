@@ -172,18 +172,22 @@ test('a wrong sha256 from the harness cannot become the blob address', () => {
 })
 
 test('blob extension follows the mime type', () => {
-  const { dir, config } = tmpConfig()
   const cases = [
     { mime: 'image/jpeg', expect: '.jpg' },
     { mime: 'image/png', expect: '.png' },
     { mime: 'application/pdf', expect: '.pdf' },
   ]
   for (const { mime, expect } of cases) {
+    // A fresh config per case. Reusing one directory made the second write an
+    // append with nothing to add, because the archive already held those turns -
+    // which is correct behaviour, but it leaves `blobs` empty and this test is
+    // about the extension, not about append semantics.
+    const { dir, config } = tmpConfig()
     const part = { kind: 'attachment', attachment: { name: 'x', mime, source: 'inline', data: Buffer.alloc(8, 3).toString('base64') } }
     const result = writeArchive({ session: SESSION, turns: [{ role: 'user', at: 1, parts: [part] }], config })
-    assert.ok(result.blobs[0].endsWith(expect), `${mime} should give ${expect}, got ${result.blobs[0]}`)
+    assert.ok(result.blobs[0]?.endsWith(expect), `${mime} should give ${expect}, got ${result.blobs[0]}`)
+    fs.rmSync(dir, { recursive: true, force: true })
   }
-  fs.rmSync(dir, { recursive: true, force: true })
 })
 
 test('reading back a slice returns the right window', () => {

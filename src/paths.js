@@ -48,6 +48,20 @@ export function dataDir(config = null, env = process.env) {
   return modern
 }
 
+/**
+ * Where the wiki lives. Never inside a project by default.
+ *
+ * Lives here rather than in `wiki.js` because several modules need to resolve it
+ * and only `wiki.js` is about *writing* the wiki. Keeping the resolver next to
+ * the data directory also means a caller that only wants the path does not pull
+ * in the renderer.
+ */
+export function wikiRoot(config) {
+  const dir = config?.wiki?.dir
+  if (dir) return path.resolve(dir)
+  return path.join(dataDir(config), 'wiki')
+}
+
 /** Where a fresh install writes, regardless of what exists. */
 export function preferredDataDir(env = process.env) {
   const fromEnv = env[ENV_DIR] || env[ENV_DIR_LEGACY]
