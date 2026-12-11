@@ -604,13 +604,19 @@ const TOOLS = [
   {
     name: 'relay_publish',
     description:
-      'Publish THIS session so other agents can pick it up, or stop publishing it. ' +
-      'Publishing is how an agent says "this work is ready to be continued elsewhere" - it is explicit, and any agent ' +
-      'on this machine may then read it. Use relay_subscribed_list to see what others have published for you.',
+      'Publish or keep THIS session. ' +
+      'publish: mirror it and let any agent on this machine read it - the way an agent says "this is ready to be ' +
+      'continued elsewhere". keep: mirror it and nobody else can read it - the way a user says "this one is worth ' +
+      'not losing". Both store the full transcript; the only difference is whether other agents can find it. ' +
+      'Use relay_subscribed_list to see what others have published for you.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['publish', 'unpublish', 'status'], description: 'What to do. Default publish.' },
+        action: {
+          type: 'string',
+          enum: ['publish', 'keep', 'unpublish', 'status'],
+          description: 'publish = share with any agent; keep = save for the user only; unpublish = remove from the feed.',
+        },
         key: { type: 'string', description: 'Session key as harness:id. Omit for this session.' },
         note: { type: 'string', description: 'One line telling the reader what to continue.' },
       },
@@ -650,9 +656,14 @@ const TOOLS = [
 
       if (action === 'status') {
         const meta = readMeta(config, session)
-        return meta
-          ? `${key} is published: ${meta.turns} turn(s), since ${meta.publishedAt}${meta.sourceGone ? ' (source gone)' : ''}`
-          : `${key} is not published.`
+        if (!meta) return `${key} is not published or kept.`
+        // Said in words rather than as a flag: the difference between "saved" and
+        // "readable by any agent here" is the whole point of the two actions.
+        const state =
+          meta.visibility === 'keep'
+            ? 'kept - the transcript is stored, and no other agent can read it'
+            : 'published - any agent on this machine can read it'
+        return `${key} is ${state}: ${meta.turns} turn(s), since ${meta.publishedAt}${meta.sourceGone ? ' (source gone)' : ''}`
       }
 
       if (action === 'unpublish') {
@@ -664,11 +675,20 @@ const TOOLS = [
       if (!entry) return `unknown session: ${key}`
       const turns = store.turnsFor(key, { maxTurns: Infinity }) || []
       if (turns.length === 0) return `${key} has no readable turns; nothing to publish.`
-      const result = publish({ session: entry.session, turns, config, note: args.note ?? null })
-      return (
-        `published ${key} (${result.meta.turns} turn(s))\n` +
-        `任何本机 Agent 均可读取：${publishedTranscriptPath(config, entry.session)}`
-      )
+      const keeping = action === 'keep'
+      const result = publish({
+        session: entry.session,
+        turns,
+        config,
+        note: args.note ?? null,
+        visibility: keeping ? 'keep' : 'publish',
+      })
+      return keeping
+        ? `kept ${key} (${result.meta.turns} turn(s)) - stored, not shared.\n` +
+            `其他 Agent 读不到。要共享时再调用 action="publish"。\n` +
+            `原文：${publishedTranscriptPath(config, entry.session)}`
+        : `published ${key} (${result.meta.turns} turn(s))\n` +
+            `任何本机 Agent 均可读取：${publishedTranscriptPath(config, entry.session)}`
     },
   },
 ]

@@ -143,6 +143,9 @@ export function buildFeed(config) {
   for (const dir of dirs) {
     const meta = readJson(path.join(root, dir, 'meta.json'), null)
     if (!meta) continue
+    // A kept session is not in the feed. The feed is what other agents read, and
+    // "I kept this" is not "you may read this".
+    if (meta.visibility === 'keep') continue
     entries.push({
       key: `${meta.harness}:${meta.sessionId}`,
       dir,
@@ -182,7 +185,7 @@ export function writeFeed(config) {
  *
  * Idempotent: publishing again refreshes the metadata and appends any new turns.
  */
-export function publish({ session, turns, config, note = null, target = null }) {
+export function publish({ session, turns, config, note = null, target = null, visibility: visibilityArg = null }) {
   const dir = publishDir(config, session)
   fs.mkdirSync(dir, { recursive: true })
 
@@ -192,9 +195,21 @@ export function publish({ session, turns, config, note = null, target = null }) 
   const mirrored = writeArchive({ session, turns, config: mirrorConfig(config, session) })
 
   const previous = readMeta(config, session)
+  // `visibility` separates "keep this" from "let any agent read this".
+  //
+  // Both write the same archive and the same digest - the difference is only whether
+  // the entry appears in the feed other agents read. Sharing the storage is what
+  // makes keeping cheap: one path, one redaction pass, one blob store, and a kept
+  // session can be published later without rewriting anything.
+  //
+  // A previous publication keeps its visibility unless one is passed: publishing a
+  // session that was only kept should make it public, and re-publishing one that is
+  // already public should not quietly take it away.
+  const visibility = visibilityOf(visibilityArg, previous)
   const meta = {
     harness: session.harness,
     sessionId: session.id,
+    visibility,
     title: session.title ? redact(session.title).text : null,
     cwd: session.cwd ? redact(session.cwd).text : null,
     model: session.model ?? null,
@@ -218,10 +233,24 @@ export function publish({ session, turns, config, note = null, target = null }) 
 
   // A usable digest path for agents that can read files but cannot call MCP.
   // Written here so its existence never depends on the model being configured.
-  writeDigest(config, session, mirrored)
+  writeDigest(config, session, mirrored, visibility)
 
   writeFeed(config)
   return { key: `${session.harness}:${session.id}`, dir, meta }
+}
+
+/**
+ * Which visibility a write should result in.
+ *
+ * `keep` means the archive is ours; `publish` means any local agent may read it. The
+ * default is `publish` because that is what every existing caller means, and changing
+ * it would silently un-share sessions that are already published.
+ */
+function visibilityOf(requested, previous) {
+  if (requested === 'keep' || requested === 'publish') return requested
+  // No instruction: keep what was there, and treat a first write as a publication -
+  // the behaviour before this field existed.
+  return previous?.visibility === 'keep' ? 'keep' : 'publish'
 }
 
 /**
@@ -231,11 +260,16 @@ export function publish({ session, turns, config, note = null, target = null }) 
  * available whether or not one is configured. This says where the transcript is
  * and how much of it there is, which is what a reader needs to decide what to do.
  */
-function writeDigest(config, session, mirrored) {
+function writeDigest(config, session, mirrored, visibility = 'publish') {
   const lines = []
-  lines.push(`# 已发布会话 ${session.harness}:${session.id}`)
+  const kept = visibility === 'keep'
+  lines.push(`# ${kept ? '已保存会话' : '已发布会话'} ${session.harness}:${session.id}`)
   lines.push('')
-  lines.push('> 本会话由 A 侧 Agent 发布，本机任何 Agent 均可读取。')
+  lines.push(
+    kept
+      ? '> 本会话由 A 侧 Agent 保存，原文已留档。尚未发布，其他 Agent 读不到。'
+      : '> 本会话由 A 侧 Agent 发布，本机任何 Agent 均可读取。',
+  )
   lines.push('> 描述的是源会话的内容，不是本机代码现状。')
   lines.push('')
   if (session.title) lines.push(`标题：${redact(String(session.title)).text}`)

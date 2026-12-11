@@ -291,3 +291,70 @@ test('the published root is user-level, never inside a project', () => {
   const fallback = publishRoot({ relay: { dir: config.relay.dir } })
   assert.ok(fallback.endsWith(path.join('.rakko-memo', 'published')) || fallback.includes('published'))
 })
+
+// "Keep this" and "publish this" are different sentences, and the difference is not
+// where the file is - both store the whole transcript in the same place. It is
+// whether the feed other agents read lists it.
+//
+// The temptation is to treat keeping as a weaker publication, which it is not: a kept
+// session is one the user does not want shared, and putting it in the feed would be
+// the exact disclosure they avoided.
+test('a kept session is stored but absent from the feed', async () => {
+  const { dir, config } = tempConfig()
+  const s = session({ id: 'keep1' })
+  const turns = talk(2)
+  const published = publish({ session: s, turns, config, visibility: 'publish' })
+
+  if (published.meta.visibility !== 'publish') throw new Error('publish should be published by default')
+  const feedWith = buildFeed(config)
+  assert.ok(feedWith.published.some((e) => e.key === 'cindy:keep1'), 'a published session is in the feed')
+
+  // Now the same session, kept.
+  publish({ session: s, turns, config, visibility: 'keep' })
+  const feed = buildFeed(config)
+  assert.equal(
+    feed.published.some((e) => e.key === 'cindy:keep1'),
+    false,
+    'a kept session must not be readable by other agents',
+  )
+  // But the transcript is still there - that is what "kept" means.
+  assert.ok(fs.existsSync(publishedTranscriptPath(config, s)), 'the transcript survives being kept')
+
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('keeping a published session withdraws it from the feed', async () => {
+  const { dir, config } = tempConfig()
+  const s = session({ id: 'drop1' })
+  const turns = talk(2)
+  publish({ session: s, turns, config, visibility: 'publish' })
+  publish({ session: s, turns, config, visibility: 'keep' })
+  assert.equal(buildFeed(config).published.some((e) => e.key === 'cindy:drop1'), false)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('publishing a kept session makes it visible, and re-publishing changes nothing', async () => {
+  const { dir, config } = tempConfig()
+  const s = session({ id: 'later1' })
+  const turns = talk(2)
+  publish({ session: s, turns, config, visibility: 'keep' })
+  assert.equal(buildFeed(config).published.length, 0)
+
+  publish({ session: s, turns, config, visibility: 'publish' })
+  assert.equal(buildFeed(config).published.length, 1)
+
+  // A second publish without a visibility keeps it public: re-sharing must not
+  // quietly take access away from agents that already have the path.
+  publish({ session: s, turns, config })
+  assert.equal(buildFeed(config).published.length, 1)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a first write with no visibility is a publication, as it always was', async () => {
+  // The field is new; every existing caller passes nothing and must keep working.
+  const { dir, config } = tempConfig()
+  const s = session({ id: 'compat1' })
+  publish({ session: s, turns: talk(2), config })
+  assert.equal(buildFeed(config).published.length, 1)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
