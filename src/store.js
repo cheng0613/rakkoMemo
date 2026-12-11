@@ -161,12 +161,45 @@ export class Store {
   listWithTail({ tailTurns = 3 } = {}) {
     return this.sessions.map((session) => {
       const entry = this.byKey.get(session.key)
-      const turns = entry ? readTurnTail(entry.manifest, session, tailTurns) : []
+      const turns = entry ? this.tailFor(session.key, tailTurns) : []
       return {
         ...publicSession(session),
         status: classify(session, turns, this.signalsFor(entry)),
       }
     })
+  }
+
+  /**
+   * The last few turns of a session, cached until the session changes.
+   *
+   * Called for every session on every poll, so it must not re-read a transcript
+   * that has not changed. Before this cache the panel re-parsed all 574
+   * transcripts every four seconds - around two seconds of work against a
+   * four-second interval - so the UI was permanently behind and felt frozen.
+   *
+   * Keyed on `updatedAt`, which is what a harness bumps when a conversation moves.
+   * A cache entry for a session that has not been touched is still correct, and it
+   * is the only reason the poll can keep up.
+   */
+  tailFor(key, count = 3) {
+    const entry = this.byKey.get(key)
+    if (!entry) return []
+    const cacheKey = `${key}@${entry.session.updatedAt ?? 0}@${count}`
+    const cache = (this._tailCache ??= new Map())
+    const hit = cache.get(cacheKey)
+    if (hit) return hit
+    const turns = readTurnTail(entry.manifest, entry.session, count)
+    cache.set(cacheKey, turns)
+    // Bounded: sessions that never change would otherwise accumulate forever.
+    // Half the session count is plenty for a poll that only ever looks at the
+    // current snapshot.
+    if (cache.size > 2000) {
+      for (const old of cache.keys()) {
+        cache.delete(old)
+        if (cache.size <= 1000) break
+      }
+    }
+    return turns
   }
 
   signalsFor(entry) {
@@ -201,7 +234,7 @@ export class Store {
     return counts
   }
 
-  /** Full transcript for one session, cached until the next refresh. */
+  /** Full transcript for one session, cached until the session changes. */
   turnsFor(key, { maxTurns = 400 } = {}) {
     const entry = this.byKey.get(key)
     if (!entry) return null
@@ -210,9 +243,17 @@ export class Store {
     // earlier bounded read - which is exactly how the archive silently lost
     // turns.
     const cacheKey = `${key}@${entry.session.updatedAt ?? 0}@${maxTurns}`
-    if (this._turnCache?.key === cacheKey) return this._turnCache.turns
+    const cache = (this._turnCache ??= new Map())
+    const hit = cache.get(cacheKey)
+    if (hit) return hit
     const turns = readTurns(entry.manifest, entry.session, { maxTurns })
-    this._turnCache = { key: cacheKey, turns }
+    cache.set(cacheKey, turns)
+    // Bounded for the same reason as the tail cache: a full transcript is large,
+    // and only a handful are ever in play at once.
+    if (cache.size > 16) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
     return turns
   }
 

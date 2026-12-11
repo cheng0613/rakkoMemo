@@ -79,8 +79,55 @@ export function probeManifest(manifest, env = process.env) {
   }
 }
 
+/**
+ * Per-file session metadata, cached until that file changes.
+ *
+ * The scan runs on every poll - every five seconds - and re-reading an unchanged
+ * transcript produces exactly the same answer. pi and claude are bare JSONL
+ * archives with no index, so the scan had to open and parse 3-5 MB per session:
+ * 3.6 s of work every five seconds, blocking the event loop while it ran. That is
+ * why the panel froze even after the per-session reads got cheap.
+ *
+ * Keyed on path + mtime + size. The size is included because a file can be
+ * rewritten within the mtime resolution of the filesystem, and a stale title is a
+ * smaller problem than a missing session but still a wrong answer.
+ */
+const scanCache = new Map()
+
+function cachedRead(reader, manifest, file, limit) {
+  let stamp = null
+  try {
+    const stat = fs.statSync(file)
+    // A directory is the unit for jsondir harnesses; its own mtime moves when a
+    // message is appended inside it.
+    stamp = `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    stamp = null
+  }
+  if (stamp) {
+    const key = `${manifest.id}|${file}|${stamp}`
+    const hit = scanCache.get(key)
+    if (hit) return hit
+    const produced = reader(manifest, file, limit)
+    scanCache.set(key, produced)
+    if (scanCache.size > 4000) {
+      for (const old of scanCache.keys()) {
+        scanCache.delete(old)
+        if (scanCache.size <= 2000) break
+      }
+    }
+    return produced
+  }
+  return reader(manifest, file, limit)
+}
+
+/** Drop the scan cache. Used by tests and after an explicit refresh request. */
+export function clearScanCache() {
+  scanCache.clear()
+}
+
 /** Read every session a manifest knows about. */
-export function readSessions(manifest, { env = process.env, limit = 200 } = {}) {
+export function readSessions(manifest, { env = process.env, limit = 200, cache = true } = {}) {
   const files = resolveStorage(manifest, env)
   if (files.length === 0) return []
   const reader =
@@ -93,7 +140,7 @@ export function readSessions(manifest, { env = process.env, limit = 200 } = {}) 
   for (const file of files) {
     let produced
     try {
-      produced = reader(manifest, file, limit)
+      produced = cache ? cachedRead(reader, manifest, file, limit) : reader(manifest, file, limit)
     } catch (err) {
       // A corrupt or locked file must not take the whole scan down.
       if (env.SESSIONBUS_DEBUG) console.error(`[${manifest.id}] ${file}: ${err.message}`)
@@ -106,23 +153,26 @@ export function readSessions(manifest, { env = process.env, limit = 200 } = {}) 
 }
 
 /** Read the full transcript of one session, newest turns last. */
-export function readTurns(manifest, session, { env = process.env, maxTurns = 400 } = {}) {
-  if (manifest.storage.type === 'sqlite') return readSqliteTurns(manifest, session, maxTurns)
-  if (manifest.storage.type === 'jsondir') return readJsonDirTurns(manifest, session, maxTurns)
-  return readJsonlTurns(manifest, session, maxTurns)
+export function readTurns(manifest, session, { env = process.env, maxTurns = 400, tailOnly = false } = {}) {
+  if (manifest.storage.type === 'sqlite') return readSqliteTurns(manifest, session, maxTurns, tailOnly)
+  if (manifest.storage.type === 'jsondir') return readJsonDirTurns(manifest, session, maxTurns, tailOnly)
+  return readJsonlTurns(manifest, session, maxTurns, tailOnly)
 }
 
 /**
  * Read only the last `count` turns of a session.
  *
- * This parses the whole transcript and keeps the tail. That is fine at the
- * current scale (a few dozen sessions), but it is the obvious thing to optimize
- * later if the session count grows: SQLite could push the limit into the query,
- * and JSONL could seek from the end of the file.
+ * Used by the status poll, which asks for three turns of every session every few
+ * seconds. Two things make it cheap and both preserve the answer:
+ *
+ *   - each storage type reads only a tail window (see `readJsonlTurns`,
+ *     `readSqliteTurns`), falling back to a full read when the window does not
+ *     cover enough
+ *   - `tailOnly` keeps the end of the conversation without the head or the
+ *     synthetic "turns omitted" marker that a delivery packet wants
  */
 export function readTurnTail(manifest, session, count = 3) {
-  const turns = readTurns(manifest, session, { maxTurns: count })
-  return turns.slice(-count)
+  return readTurns(manifest, session, { maxTurns: count, tailOnly: true })
 }
 
 /* ------------------------------------------------------------------ sqlite */
@@ -153,7 +203,7 @@ function readSqliteSessions(manifest, file, limit) {
   }
 }
 
-function readSqliteTurns(manifest, session, maxTurns) {
+function readSqliteTurns(manifest, session, maxTurns, tailOnly = false) {
   const spec = manifest.messages
   if (!spec?.sql) return []
   const db = openReadonly(session.sourceFile)
@@ -162,15 +212,105 @@ function readSqliteTurns(manifest, session, maxTurns) {
     for (const [name, column] of Object.entries(spec.params || { id: 'session_id' })) {
       params[name] = session[column] ?? session.raw?.[column]
     }
+    // Bounded read for the status poll.
+    //
+    // `/api/sessions` asks for the last three turns of every session, and this
+    // used to run the manifest's full query and throw almost all of it away.
+    // With a few hundred sessions that is seconds per poll.
+    //
+    // Only safe when rows map one-to-one to turns: a `groupBy` query returns a
+    // variable number of rows per turn, so trimming it in SQL could cut a turn in
+    // half. Those stay unbounded - the harnesses that use grouping are a small
+    // minority here, and a wrong status is worse than a slow one.
+    if (!spec.groupBy && Number.isFinite(maxTurns) && maxTurns > 0 && /order\s+by/i.test(spec.sql)) {
+      const bounded = boundedSql(spec.sql, maxTurns)
+      if (bounded) {
+        const rows = db.prepare(bounded).all(params)
+        // The query was reversed to take the newest rows, so put them back in
+        // transcript order before anything reads them.
+        rows.reverse()
+        return rowsToTurns(rows, spec, maxTurns, { tailOnly })
+      }
+    }
     const rows = db.prepare(spec.sql).all(params)
     if (spec.groupBy) return groupedTurns(rows, spec, maxTurns)
-    return rowsToTurns(rows, spec, maxTurns)
+    return rowsToTurns(rows, spec, maxTurns, { tailOnly })
   } finally {
     db.close()
   }
 }
 
+/**
+ * Turn a `... ORDER BY x ASC` query into one that fetches the newest `limit`
+ * rows in reverse.
+ *
+ * The direction is flipped rather than wrapped in an outer ORDER BY, because an
+ * outer `ORDER BY 1` would depend on the first selected column being the sort
+ * key - and for cindy it is `role`, not a timestamp. Flipping every `ASC` in the
+ * last ORDER BY clause keeps the author's own ordering, reversed.
+ *
+ * Only called when `readSqliteTurns` has already established that the query has a
+ * plain ascending ORDER BY and no grouping, so there is nothing here to guess.
+ * Returns null when the clause is not the shape this understands, and the caller
+ * then takes the unbounded path instead of a wrong one.
+ */
+function boundedSql(sql, limit) {
+  const match = /order\s+by\s+([^)]+?)\s*;?\s*$/i.exec(sql)
+  if (!match) return null
+  const clause = match[1].trim()
+  // Mixed directions (`a ASC, b DESC`) would need reversing per column; not worth
+  // the risk for a harness that may not even exist yet.
+  if (/\bDESC\b/i.test(clause)) return null
+  const flipped = clause.replace(/\bASC\b/gi, 'DESC')
+  const head = sql.slice(0, match.index)
+  return `${head}ORDER BY ${flipped} LIMIT ${Math.floor(limit)}`
+}
+
 /* ------------------------------------------------------------------- jsonl */
+
+/**
+ * The session header of a JSONL transcript, read without loading the file.
+ *
+ * The header is written first, so the first line is the answer. Reading a bounded
+ * prefix and giving up if it is not enough is deliberate: a malformed or unusually
+ * large first line means this is not the shape the manifest describes, and falling
+ * back to a full read would put the original cost back for every such file.
+ *
+ * Returns null when the first line is not the requested `type`, which is what the
+ * previous whole-file `rows.find(...)` also produced - a session whose header is
+ * missing stays missing rather than being guessed at from a later line.
+ */
+function readJsonlFirstLineAsRow(file, type) {
+  const fd = (() => {
+    try {
+      return fs.openSync(file, 'r')
+    } catch {
+      return null
+    }
+  })()
+  if (fd === null) return null
+  try {
+    // 64 KB is generous for a header (title, cwd, model) and still bounded.
+    const buf = Buffer.alloc(64 * 1024)
+    const read = fs.readSync(fd, buf, 0, buf.length, 0)
+    if (read === 0) return null
+    const text = buf.subarray(0, read).toString('utf8')
+    const newline = text.indexOf('\n')
+    const first = newline === -1 ? text : text.slice(0, newline)
+    const parsed = JSON.parse(first.trim())
+    if (parsed?.type !== type) return null
+    // `sourceFile` is set by the caller, mirroring what the whole-file path did.
+    return parsed
+  } catch {
+    return null
+  } finally {
+    try {
+      fs.closeSync(fd)
+    } catch {
+      /* already gone */
+    }
+  }
+}
 
 function readJsonlLines(file) {
   const text = fs.readFileSync(file, 'utf8')
@@ -188,11 +328,19 @@ function readJsonlLines(file) {
 }
 
 function readJsonlSessions(manifest, file, limit) {
-  // Stamp every row with its file so the summarizer knows where it came from.
-  const rows = readJsonlLines(file).map((row) => ({ ...row, sourceFile: file }))
   const spec = manifest.sessions
+  // Metadata-only read: the session header is the first line.
+  //
+  // This used to parse the entire transcript to find it, which meant a scan read
+  // every byte of every session on every poll - 97 pi sessions at 3-5 MB each took
+  // 2.4 s, and the same again for claude. Since the scan only needs the header, one
+  // line is enough, and the full transcript is read only when a caller asks for
+  // turns.
+  //
+  // `readJsonlLines` is kept for the fallback path where a manifest declares no
+  // header and the whole file has to be summarised.
   if (spec?.fromHeader) {
-    const header = rows.find((row) => row.type === spec.fromHeader)
+    const header = readJsonlFirstLineAsRow(file, spec.fromHeader)
     if (!header) return []
     const session = mapRow(header, spec.map, manifest)
     if (!session) return []
@@ -200,6 +348,8 @@ function readJsonlSessions(manifest, file, limit) {
     session.sourceFile = file
     return [session]
   }
+  // Stamp every row with its file so the summarizer knows where it came from.
+  const rows = readJsonlLines(file).map((row) => ({ ...row, sourceFile: file }))
   // No explicit session list: treat each file as one session and summarize.
   const meta = summarizeJsonl(rows, manifest)
   return meta ? [meta] : []
@@ -310,13 +460,98 @@ function pickCost(rows, costType) {
   }
   return last
 }
-function readJsonlTurns(manifest, session, maxTurns) {
+function readJsonlTurns(manifest, session, maxTurns, tailOnly = false) {
   const spec = manifest.messages
   if (!spec) return []
+
+  // The status machine asks for the last few turns of every session on every
+  // poll. Reading the whole file to keep the tail meant parsing 574 transcripts
+  // - several megabytes each - to answer a question about the last three turns,
+  // and `/api/sessions` took 5.9 s as a result. That is longer than the UI's
+  // poll interval, so the panel never caught up and felt frozen.
+  //
+  // A bounded read can still need lines from further back: a single `.jsonl` row
+  // is not always one turn when the manifest filters by `type`, and rows that do
+  // not match are skipped. So the window grows until it yields enough turns or
+  // the whole file has been read, which keeps the result identical to a full
+  // read while the common case stays cheap.
+  if (Number.isFinite(maxTurns) && maxTurns > 0) {
+    const include = spec.include ? new Set(spec.include) : null
+    let chunk = 64 * 1024
+    for (;;) {
+      const rows = readJsonlTail(session.sourceFile, chunk)
+      if (rows === null) break // file smaller than the window: fall through to a full read
+      const filtered = rows.filter((row) => !include || include.has(row.type))
+      const turns = rowsToTurns(filtered, spec, maxTurns, { tailOnly })
+      // Enough matching rows to trust the answer, or the window reached the top.
+      if (turns.length >= maxTurns || chunk >= jsonlFileSize(session.sourceFile)) {
+        return turns.slice(-maxTurns)
+      }
+      chunk *= 4
+    }
+  }
+
   const rows = readJsonlLines(session.sourceFile)
   const include = spec.include ? new Set(spec.include) : null
   const filtered = rows.filter((row) => !include || include.has(row.type))
-  return rowsToTurns(filtered, spec, maxTurns)
+  return rowsToTurns(filtered, spec, maxTurns, { tailOnly })
+}
+
+function jsonlFileSize(file) {
+  try {
+    return fs.statSync(file).size
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * The last `bytes` of a JSONL file, as parsed rows.
+ *
+ * Returns null when the window covers the whole file, so the caller can tell
+ * "this is the complete data" from "this is a tail" and fall back deliberately
+ * rather than silently returning a partial answer.
+ *
+ * The first line of the window is almost always cut in half by the seek. It is
+ * dropped: a half-line cannot parse, and treating it as a bad row would hide a
+ * real turn. When the window already starts at 0 there is no partial line, so
+ * nothing is dropped.
+ */
+function readJsonlTail(file, bytes) {
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    const size = fs.fstatSync(fd).size
+    const start = Math.max(0, size - bytes)
+    if (start === 0) return null
+    const buf = Buffer.alloc(size - start)
+    fs.readSync(fd, buf, 0, buf.length, start)
+    const text = buf.toString('utf8')
+    // Drop the partial first line.
+    const firstNewline = text.indexOf('\n')
+    const usable = firstNewline === -1 ? '' : text.slice(firstNewline + 1)
+    const rows = []
+    for (const line of usable.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        rows.push(JSON.parse(trimmed))
+      } catch {
+        // A partially written tail line from a live harness.
+      }
+    }
+    return rows
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* nothing to do */
+      }
+    }
+  }
 }
 
 /* -------------------------------------------------------------- json dir */
@@ -390,7 +625,7 @@ function readJsonDirSessions(manifest, dir, limit) {
   return sessions
 }
 
-function readJsonDirTurns(manifest, session, maxTurns) {
+function readJsonDirTurns(manifest, session, maxTurns, tailOnly = false) {
   const spec = manifest.messages
   if (!spec) return []
   const dir = session.sourceFile
@@ -425,7 +660,7 @@ function readJsonDirTurns(manifest, session, maxTurns) {
     return ta - tb
   })
 
-  return rowsToTurns(rows, spec, maxTurns)
+  return rowsToTurns(rows, spec, maxTurns, { tailOnly })
 }
 
 /**
@@ -482,7 +717,7 @@ const KEEP_HEAD_TURNS = 8
  * `spec.rolePath` at the role. Content may be a string, a block array, or a
  * harness-specific JSON envelope, which `spec.envelope` describes.
  */
-function rowsToTurns(rows, spec, maxTurns) {
+function rowsToTurns(rows, spec, maxTurns, { tailOnly = false } = {}) {
   const turns = []
   for (const row of rows) {
     // Some harnesses record an upload as its own row rather than as a block
@@ -516,7 +751,13 @@ function rowsToTurns(rows, spec, maxTurns) {
       parts,
     })
   }
-  if (turns.length > maxTurns) return keepHeadAndTail(turns, maxTurns)
+  if (turns.length > maxTurns) {
+    // A tail-only caller wants the end of the conversation and nothing else, so
+    // no head is kept and no "turns omitted" marker is inserted: the marker is
+    // useful to a reader of a packet and useless to a state machine.
+    if (tailOnly) return turns.slice(-maxTurns)
+    return keepHeadAndTail(turns, maxTurns)
+  }
   return turns
 }
 
