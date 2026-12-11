@@ -16,6 +16,14 @@
 
 * { box-sizing: border-box; }
 
+/* The `hidden` attribute is `display: none` in the UA sheet, which loses to any
+   author rule that sets `display`. Every panel here sets `display: flex` for its
+   layout, so `hidden` silently stopped working - the tray showed an empty
+   "0 项" box on launch for exactly this reason, and `#library` and `#batch` had
+   each grown their own `[hidden]` fix before anyone noticed it was one problem.
+   This is that fix, in one place. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   height: 100vh;
@@ -53,13 +61,59 @@ button {
 }
 button:hover { border-color: var(--accent); }
 
+/* A source that cannot be read. The rows are hidden behind a toggle, so this is
+   the only place the failure is visible without opening it. */
+button.warn { border-color: var(--warn); color: var(--warn); }
+
+/* The pane before a session is chosen. It is the largest area in the window, so
+   it answers the question the app exists for rather than saying "pick one". */
+.welcome { padding: 28px 24px; max-width: 620px; }
+.welcome h2 { margin: 0 0 6px; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+.welcome-lead { margin: 0 0 22px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.welcome-cards { display: flex; gap: 10px; margin-bottom: 18px; }
+.welcome-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 13px 14px;
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.welcome-card:disabled { opacity: 0.55; cursor: default; }
+/* The count is the point, so it leads and carries the weight. */
+.welcome-n { font-size: 22px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.welcome-l { font-size: 12.5px; color: var(--text); }
+.welcome-t { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.welcome-resume {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.welcome-resume-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.welcome-resume-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+
 #harnesses {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
   padding: 10px 16px;
   border-bottom: 1px solid var(--line);
+  background: var(--panel);
 }
+
+/* A rule that sets `display` beats the `hidden` attribute, because `hidden` is
+   only `display: none` in the UA sheet and loses to any author rule. Writing the
+   toggle as `section[hidden]` rather than relying on the attribute is what makes
+   the section actually disappear. */
+#sources[hidden], #harnesses[hidden], #clients[hidden] { display: none; }
 
 .chip {
   display: flex;

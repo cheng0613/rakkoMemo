@@ -15,10 +15,19 @@
       <button id="mode" title="切换到批量转接">批量转接</button>
       <button id="lib-open" title="查看所有会话（含已归档）">会话库</button>
       <button id="refresh" title="重新扫描">刷新</button>
+      <button id="sources-toggle" title="会话来源与正在运行的客户端" aria-expanded="false">来源</button>
     </header>
 
-    <section id="harnesses"></section>
-    <section id="clients"></section>
+    <!-- Sources and listening clients.
+
+         Both were full-width rows above the session list, so the first thing on
+         every launch was a row of counts and a row of port numbers - debugging
+         output, pushing the list down 90px. They answer "what is connected", which
+         is a setting and not something to read every time. They are kept, because
+         a missing harness has to be discoverable, but they open on request. -->
+    <section id="sources" hidden></section>
+    <section id="harnesses" hidden></section>
+    <section id="clients" hidden></section>
 
     <main>
       <aside>
@@ -26,7 +35,13 @@
         <ul id="sessions"></ul>
       </aside>
       <article id="detail">
-        <p class="muted pad">选择一个会话查看转录。</p>
+        <!-- Before a session is chosen this pane is 70% of the window. It used to
+             hold one muted sentence, so opening the app showed an empty list on
+             the left and nothing at all on the right. It now answers the question
+             the app exists for: what did I just stop in the middle of. -->
+        <div id="welcome" class="welcome">
+          <p class="muted pad">加载中…</p>
+        </div>
       </article>
     </main>
 

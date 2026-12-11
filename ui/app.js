@@ -66,12 +66,29 @@ async function poll() {
     // programmatic entry point.
     state.targets = health.harnesses.filter((h) => h.ok).map((h) => h.id)
     $('scan').textContent = `扫描于 ${new Date(data.lastScanAt).toLocaleTimeString()}`
+    // The toggle carries the count, because the rows it hides are where a broken
+    // source used to be visible. Without this, closing them would mean a harness
+    // that failed to parse became invisible instead of merely out of the way.
+    const bad = health.harnesses.filter((h) => !h.ok).length
+    const good = health.harnesses.length - bad
+    const toggle = $('sources-toggle')
+    toggle.textContent = bad > 0 ? `来源 ${good}/${health.harnesses.length} ⚠` : `来源 ${good}`
+    toggle.classList.toggle('warn', bad > 0)
+    toggle.title = bad > 0
+      ? `${bad} 个来源不可读：${health.harnesses.filter((h) => !h.ok).map((h) => h.id).join(', ')}`
+      : '所有来源都可读'
     renderHarnesses()
     // Rebuilding the list means re-creating ~5700 DOM nodes and letting the
     // browser lay them out again. On a quiet machine the sessions do not change
     // between polls, so most of that work produced an identical result - it was
     // the difference between a responsive panel and a visibly stuttering one.
-    if (changed) renderSessions()
+    // The welcome pane counts from the same list, so it refreshes with it. It is
+    // cheap - three filters over an array already in memory - and leaving it stale
+    // would make the right pane disagree with the left one beside it.
+    if (changed) {
+      renderSessions()
+      renderWelcome()
+    }
     // Client discovery is slower than the session poll, so it is fetched
     // separately and its failure must not break the dashboard.
     loadClients()
@@ -87,7 +104,10 @@ async function loadClients() {
   } catch {
     state.clients = []
   }
-  renderClients()
+  // Only painted when the section is open. The client scan shells out to the OS
+  // and probes ports, and rebuilding its chips for a hidden section is work no
+  // one sees - `setSourcesOpen` renders on open instead.
+  if (!$('sources').hidden) renderClients()
 }
 
 /**
@@ -1286,6 +1306,108 @@ function ago(ts) {
 
 /* ------------------------------------------------------------------ boot */
 
+/**
+ * The right-hand pane before anything is selected.
+ *
+ * It was one muted sentence, so on launch the app showed a list on the left and
+ * 1000px of nothing on the right. The empty space is the largest area in the
+ * window and it was saying "pick something" without helping to pick.
+ *
+ * Three questions are answered from the list already in memory - no extra request,
+ * and every number is counted from `state.sessions` rather than written down:
+ *   unfinished  sessions whose transcript ends without a reply, minus deliberate
+ *               stops. This is the one thing the panel found that was invisible
+ *               before: they were labelled 空闲 and never surfaced.
+ *   recent      worked on in the last week, which the measurement said is 24 of
+ *               730 - few enough to be a real answer rather than a list.
+ *   archived    older than a month. Named so the reader knows the rest is kept
+ *               rather than gone.
+ *
+ * Called on every poll and re-counted, so it cannot drift from the list beside it.
+ */
+function renderWelcome() {
+  const el = $('welcome')
+  if (!el) return
+  const now = Date.now()
+  const all = state.sessions
+  if (all.length === 0) {
+    el.replaceChildren(pad('还没读到会话。检查「来源」里有没有可读的 harness。'))
+    return
+  }
+
+  const unanswered = all.filter((s) => s.status.unanswered && !s.status.interrupted)
+  const recent = all.filter((s) => s.updatedAt && now - s.updatedAt < RECENT_MS)
+  const archived = all.filter((s) => s.updatedAt && now - s.updatedAt >= ARCHIVE_MS)
+
+  el.replaceChildren()
+
+  const h2 = document.createElement('h2')
+  h2.textContent = '选一个会话'
+  const lead = document.createElement('p')
+  lead.className = 'welcome-lead'
+  lead.textContent = '点开看原文，把它交给另一个 Agent 接着干。'
+  el.append(h2, lead)
+
+  const cards = div('welcome-cards')
+  const card = (label, count, note, onClick) => {
+    const box = document.createElement('button')
+    box.className = 'welcome-card'
+    const n = span('welcome-n')
+    n.textContent = String(count)
+    const l = span('welcome-l')
+    l.textContent = label
+    const t = span('welcome-t')
+    t.textContent = note
+    box.append(n, l, t)
+    if (onClick) box.onclick = onClick
+    else box.disabled = true
+    return box
+  }
+
+  cards.append(
+    card('没回复的', unanswered.length, '最后一句是你说的话，没有被回答', () => {
+      state.listFilter = 'unanswered'
+      syncFilterTags()
+      renderSessions()
+    }),
+    card('最近一周', recent.length, '继续用过的会话', () => {
+      state.listFilter = 'recent'
+      syncFilterTags()
+      renderSessions()
+    }),
+    card('一个月以前', archived.length, '已归档，记录还在', () => {
+      state.listFilter = 'archive'
+      syncFilterTags()
+      renderSessions()
+    }),
+  )
+  el.append(cards)
+
+  // The newest unfinished one, offered directly. Counting them without pointing at
+  // one would leave the reader to find it in a list of 580.
+  const newest = [...unanswered].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
+  if (newest) {
+    const resume = div('welcome-resume')
+    const meta = div('welcome-resume-meta')
+    meta.textContent = `最近一个没回复的 · ${newest.harness} · ${ago(newest.updatedAt)}前`
+    const title = div('welcome-resume-title')
+    title.textContent = newest.title
+    const go = document.createElement('button')
+    go.className = 'primary'
+    go.textContent = '打开'
+    go.onclick = () => select(newest.key)
+    resume.append(meta, title, go)
+    el.append(resume)
+  }
+}
+
+/** Keep the filter chips agreeing with whichever control set the filter. */
+function syncFilterTags() {
+  for (const other of $('filters').querySelectorAll('.tag')) {
+    other.classList.toggle('on', other.dataset.filter === state.listFilter)
+  }
+}
+
 function buildFilters() {
   // The filters are the shapes the data actually has, measured on 730 sessions:
   // 12 touched in the last week, 81 that ended without a reply, 450 older than a
@@ -1298,7 +1420,7 @@ function buildFilters() {
     tag.textContent = label
     tag.onclick = () => {
       state.listFilter = state.listFilter === key ? null : key
-      for (const other of el.querySelectorAll('.tag')) other.classList.toggle('on', other.dataset.filter === state.listFilter)
+      syncFilterTags()
       renderSessions()
     }
     el.append(tag)
@@ -1323,7 +1445,35 @@ $('refresh').onclick = async () => {
   await poll()
 }
 
+/**
+ * Sources and clients are behind a toggle, not above the list.
+ *
+ * They were two full-width rows on every launch: a row of session counts and a
+ * row of port numbers. Both answer "what is connected", which is a setting - and
+ * together they pushed the session list down by 90px, so the first thing visible
+ * was debugging output rather than the sessions.
+ *
+ * They are not removed, because a harness that failed to parse has to be
+ * discoverable somewhere. The count on the button is what makes that possible
+ * without opening it: a harness that is down shows up as a missing number.
+ */
+function setSourcesOpen(open) {
+  const section = $('sources')
+  const toggle = $('sources-toggle')
+  section.hidden = !open
+  section.classList.toggle('on', open)
+  toggle.setAttribute('aria-expanded', String(open))
+  if (open) {
+    renderHarnesses()
+    renderClients()
+  }
+}
+
+$('sources-toggle').onclick = () => setSourcesOpen($('sources').hidden)
+setSourcesOpen(false)
+
 buildFilters()
+renderWelcome()
 poll()
 // Poll on a timer that cannot overlap itself.
 //
