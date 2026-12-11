@@ -22,8 +22,12 @@ const imp = (rel) => import(pathToFileURL(path.join(ROOT, rel)).href)
 const { loadConfig } = await imp('src/config.js')
 const { Store } = await imp('src/store.js')
 const { readWiki, wikiRoot } = await imp('src/wiki.js')
+const { readSessionPage } = await imp('src/session-page.js')
 const { searchArchive, readArchivedTurns } = await imp('src/search.js')
 const { archiveRoot, blobPath } = await imp('src/archive.js')
+const { buildFeed, readMeta, publish, unpublish, publishRoot, readPublishedTranscript, readCursor, writeCursor, publishedTranscriptPath } = await imp('src/publish.js')
+const { projectKey } = await imp('src/project.js')
+const { sessionViews, summariseViews, archivedOnly } = await imp('src/session-view.js')
 const { STATE_LABELS } = await imp('src/status.js')
 
 const { config } = loadConfig(ROOT)
@@ -176,21 +180,55 @@ const TOOLS = [
   {
     name: 'relay_wiki',
     description:
-      'Read the sessionbus wiki for this project: prior goals, decisions already made, known problems and unfinished work. ' +
-      'Call this at the start of a session to avoid re-deciding things or repeating failed approaches.',
+      'Read the wiki: what has already been decided on this project, what is unfinished, and per-session detail. ' +
+      'Two kinds of page exist. A project page accumulates decisions across every session on the project; ' +
+      'a session page holds one conversation\'s compression, each section naming the turns it came from. ' +
+      'Call this at the start of a session to avoid re-deciding things or repeating failed approaches. ' +
+      'Read a section rather than the whole page when you only need one thing.',
     inputSchema: {
       type: 'object',
       properties: {
         project: { type: 'string', description: 'Project slug. Omit to read the index.' },
+        session: {
+          type: 'string',
+          description:
+            'Session key as harness:id. Reads that session\'s own page instead of the project page. ' +
+            'Use this when the project page points at a session and you need its detail.',
+        },
+        section: {
+          type: 'string',
+          description:
+            'Return only this `## heading` section of the page, without the rest. ' +
+            'A whole project page can be tens of KB; asking for `未完成` when that is all you need ' +
+            'leaves context for the work itself.',
+        },
       },
       required: [],
     },
     async run(args) {
       const wiki = readWiki(config)
+
+      if (args.session) {
+        const raw = String(args.session)
+        const at = raw.indexOf(':')
+        if (at === -1) return `not a session key: ${raw} (expected harness:id)`
+        const page = readSessionPage(config, { harness: raw.slice(0, at), id: raw.slice(at + 1) })
+        if (!page) {
+          return (
+            `no session page for ${raw}.\n` +
+            `Session pages are written when a session is compressed (on handoff). ` +
+            `Read the original instead with relay_archive(harness=..., session=...).`
+          )
+        }
+        const text = pickSection(page.text, args.section)
+        return `${page.file}\n\n${text}`
+      }
+
       if (!args.project) return wiki.index ?? `(no wiki yet at ${wikiRoot(config)})`
       const file = path.join(wiki.root, 'projects', `${args.project}.md`)
       if (!fs.existsSync(file)) return `no page for project "${args.project}". Index:\n\n${wiki.index ?? '(empty)'}`
-      return fs.readFileSync(file, 'utf8')
+      const page = fs.readFileSync(file, 'utf8')
+      return `${file}\n\n${pickSection(page, args.section)}`
     },
   },
   {
@@ -388,7 +426,345 @@ const TOOLS = [
         .join('\n')
     },
   },
+  {
+    name: 'relay_session',
+    description:
+      'Describe one session across every layer it can reach: archived transcript, compression cache, ' +
+      'wiki page, and whether it was transferred. ' +
+      'Use this before assuming what can be read about a session - it says what actually exists on disk, ' +
+      'and which layers are stale. Call it with no arguments to list every session the archive knows about.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'Session key as harness:id. Omit to list all known sessions.' },
+        harness: { type: 'string', description: 'When listing, restrict to one harness.' },
+        missing: {
+          type: 'boolean',
+          description: 'When listing, only show sessions the live store no longer reports but the archive still holds.',
+        },
+        touched: {
+          type: 'boolean',
+          description:
+            'When listing, only show sessions that reached the archive, compression or wiki. ' +
+            'A machine can hold hundreds of sessions that were never touched, and listing them all wastes the reader\'s context.',
+        },
+        limit: { type: 'number', description: 'When listing, show at most this many (default 40).' },
+      },
+      required: [],
+    },
+    async run(args) {
+      // A single session: describe it even if the store has forgotten it, since
+      // an archived session outliving its harness record is the normal case this
+      // exists to surface.
+      if (args.key) {
+        const [harness, ...rest] = String(args.key).split(':')
+        const id = rest.join(':')
+        if (!harness || !id) return `not a session key: ${args.key} (expected harness:id)`
+        const known = store.list().find((s) => s.harness === harness && s.id === id)
+        const session = known ?? archivedOnly(config, new Set([`${harness}:${id}`])).find((s) => s.id === id)
+        if (!session) return `no session ${args.key}: it is neither in the store nor in the archive.`
+        const [view] = sessionViews([session], config)
+        return renderSessionView(view)
+      }
+
+      const live = store.list().filter((s) => !args.harness || s.harness === args.harness)
+      const liveKeys = new Set(live.map((s) => `${s.harness}:${s.id}`))
+      let sessions = live
+      if (args.missing) {
+        sessions = archivedOnly(config, liveKeys).filter((s) => !args.harness || s.harness === args.harness)
+      } else {
+        // Archived-only sessions are listed too: they are the ones the harness
+        // has deleted or compacted, which is precisely what the archive keeps.
+        const orphans = archivedOnly(config, liveKeys)
+        sessions = [...live, ...orphans]
+      }
+      if (sessions.length === 0) return 'no sessions.'
+      let views = sessionViews(sessions, config)
+      const totals = summariseViews(views)
+
+      // A machine with a few hundred sessions produces a few hundred lines, and
+      // an agent reading that has spent real context learning that most sessions
+      // were never touched. The totals line already says how many there are.
+      //
+      // Ordering: sessions with an archive first (they have something to read),
+      // then by recency, so the visible slice is the part worth looking at.
+      if (args.touched) {
+        views = views.filter((v) => v.archive.present || v.compressed.present || v.wiki.present || v.transfer.sent)
+      }
+      if (!args.key && !args.missing) {
+        views.sort((a, b) => {
+          const byArchive = Number(b.archive.present) - Number(a.archive.present)
+          if (byArchive !== 0) return byArchive
+          return String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? ''))
+        })
+      }
+      const limit = Number(args.limit) > 0 ? Number(args.limit) : 40
+      const shown = views.slice(0, limit)
+      const more = views.length > shown.length ? `\n… ${views.length - shown.length} more not shown (pass limit, or touched=true)` : ''
+
+      const header =
+        `${totals.total} sessions - ${totals.archived} archived, ${totals.compressed} compressed, ` +
+        `${totals.wiki} with a wiki page, ${totals.transferred} transferred (${(totals.bytes / 1024).toFixed(0)} KB on disk)`
+      return [header, '', ...shown.map(renderSessionView), more].filter((l) => l !== '').join('\n')
+    },
+  },
+  {
+    name: 'relay_subscribed_list',
+    description:
+      'List the sessions another agent has published for you to pick up. ' +
+      'These are the ones you are meant to read: publishing is an explicit choice by the agent that owns the session. ' +
+      'Call this at the start of a task to see whether there is prior work to continue.',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    async run() {
+      const feed = buildFeed(config)
+      if (feed.published.length === 0) {
+        return `nothing is published (${publishRoot(config)}).\nA session appears here when its owning agent publishes it.`
+      }
+      const lines = [`${feed.published.length} published session(s)\n`]
+      for (const entry of feed.published) {
+        lines.push(`- ${entry.key}  ${entry.turns} turn(s)`)
+        if (entry.title) lines.push(`    ${String(entry.title).replace(/\s+/g, ' ').slice(0, 80)}`)
+        if (entry.cwd) lines.push(`    cwd: ${entry.cwd}`)
+        if (entry.note) lines.push(`    说明: ${entry.note}`)
+        if (entry.sourceGone) {
+          // The distinction a reader has to be told: there is no original to go and
+          // check any more.
+          lines.push('    ⚠ 源会话在 Harness 中已不存在，这份镜像已是唯一副本')
+        }
+        if (entry.truncated) lines.push('    ⚠ 源会话被压缩过，镜像已按压缩后的内容重写')
+        lines.push(`    read: relay_subscribed_read(key="${entry.key}")`)
+      }
+      return lines.join('\n')
+    },
+  },
+  {
+    name: 'relay_subscribed_read',
+    description:
+      'Read a published session. Without `since`, returns its digest and the total turn count. ' +
+      'With `since`, returns only the turns after that index - which is how you catch up on a session that kept going ' +
+      'after you read it. Reading updates your cursor, so a later call with no `since` resumes where you stopped.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'Session key as harness:id, from relay_subscribed_list.' },
+        since: { type: 'number', description: 'Return turns from this index onward. Omit to continue from your cursor.' },
+        limit: { type: 'number', description: 'Maximum turns to return (default 40). Turn windows beat whole transcripts.' },
+      },
+      required: ['key'],
+    },
+    async run(args) {
+      const raw = String(args.key ?? '')
+      const at = raw.indexOf(':')
+      if (at === -1) return `not a session key: ${raw} (expected harness:id)`
+      const session = { harness: raw.slice(0, at), id: raw.slice(at + 1) }
+
+      const meta = readMeta(config, session)
+      if (!meta) {
+        return (
+          `not published: ${raw}\n` +
+          'Only sessions their owning agent published can be read this way. ' +
+          'Use relay_search or relay_archive for ordinary archived sessions.'
+        )
+      }
+
+      const mirror = readPublishedTranscript(config, session)
+      if (!mirror) return `published but the mirrored transcript is missing: ${raw}`
+      const total = mirror.total
+
+      // Reader identity: the cursor is per reader, and there is no authentication
+      // here, so the agent names itself. Recorded in the cursor file for the human
+      // who later asks "who picked this up".
+      const reader = String(args.reader ?? 'default')
+
+      const cursor = readCursor(config, session, reader)
+      const from = Number.isInteger(args.since) ? args.since : cursor?.turns ?? 0
+      const limit = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 40
+
+      if (from >= total) {
+        return `${raw}: 无新增。你已读到第 ${total} 轮（共 ${total} 轮）。`
+      }
+
+      const window = mirror.turns.slice(from, from + limit)
+      const body = window.map((turn) => {
+        const parts = (turn.parts || []).map((p) => renderArchivedPart(p)).filter(Boolean)
+        return `### ${turn.role ?? '?'} #${turn.index ?? '?'}\n${parts.join('\n')}`
+      })
+      const shown = from + window.length
+      // Cursor written only after the turns are actually in the reply. Recording it
+      // first would mark turns read that were never delivered.
+      writeCursor(config, session, reader, { turns: shown })
+
+      const head =
+        `${raw}  turns ${from}-${shown - 1} of ${total}` +
+        (shown < total ? `  (${total - shown} more: call again)` : '  (caught up)') +
+        (meta.sourceGone ? '\n⚠ 源会话已不存在，这是发布时的镜像' : '')
+      return `${head}\n\n${body.join('\n\n')}`
+    },
+  },
+  {
+    name: 'relay_publish',
+    description:
+      'Publish THIS session so other agents can pick it up, or stop publishing it. ' +
+      'Publishing is how an agent says "this work is ready to be continued elsewhere" - it is explicit, and any agent ' +
+      'on this machine may then read it. Use relay_subscribed_list to see what others have published for you.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['publish', 'unpublish', 'status'], description: 'What to do. Default publish.' },
+        key: { type: 'string', description: 'Session key as harness:id. Omit for this session.' },
+        note: { type: 'string', description: 'One line telling the reader what to continue.' },
+      },
+      required: [],
+    },
+    async run(args) {
+      const action = args.action ?? 'publish'
+      const key = typeof args.key === 'string' && args.key.includes(':') ? args.key : thisSessionKey()
+      if (!key) {
+        // Refusing to guess, and saying why. A candidate list lets the caller
+        // answer in one more call; a guess would publish the wrong conversation.
+        const candidates = candidateSessions()
+        if (candidates.length === 0) {
+          return (
+            'cannot tell which session this is, and there are no sessions in this working directory.\n' +
+            'Pass key="harness:id" (see relay_session for the ids).'
+          )
+        }
+        const lines = [
+          'cannot tell which session this is: the harness does not tell an MCP server its session id.',
+          'Pass key="harness:id". Candidates in this working directory, newest first:',
+          '',
+        ]
+        for (const c of candidates) {
+          const age = c.updatedAt ? `${Math.round((Date.now() - c.updatedAt) / 60000)} 分钟前` : '时间未知'
+          lines.push(`- ${c.harness}:${c.id}  ${age}`)
+          if (c.title) lines.push(`    ${String(c.title).replace(/\s+/g, ' ').slice(0, 70)}`)
+        }
+        lines.push('', 'Pick one and call again with key="<harness:id>". This tool does not guess on purpose:')
+        lines.push('publishing the wrong session would expose a conversation that was not chosen.')
+        return lines.join('\n')
+      }
+
+      const [harness, ...rest] = key.split(':')
+      const session = { harness, id: rest.join(':') }
+      const entry = store.byKey.get(key)
+
+      if (action === 'status') {
+        const meta = readMeta(config, session)
+        return meta
+          ? `${key} is published: ${meta.turns} turn(s), since ${meta.publishedAt}${meta.sourceGone ? ' (source gone)' : ''}`
+          : `${key} is not published.`
+      }
+
+      if (action === 'unpublish') {
+        return unpublish(config, session).ok
+          ? `unpublished ${key}. The transcript stays on disk for anyone who already has the path.`
+          : `${key} was not published.`
+      }
+
+      if (!entry) return `unknown session: ${key}`
+      const turns = store.turnsFor(key, { maxTurns: Infinity }) || []
+      if (turns.length === 0) return `${key} has no readable turns; nothing to publish.`
+      const result = publish({ session: entry.session, turns, config, note: args.note ?? null })
+      return (
+        `published ${key} (${result.meta.turns} turn(s))\n` +
+        `任何本机 Agent 均可读取：${publishedTranscriptPath(config, entry.session)}`
+      )
+    },
+  },
 ]
+
+/**
+ * The session this MCP server was started for, if it can be told.
+ *
+ * The server is launched from the project the agent works in, and `cwd` is what
+ * publishes to the project's own record. Returns null rather than guessing: a
+ * publication attributed to the wrong session is worse than being asked to pass
+ * the key.
+ */
+/**
+ * The session this server is running for, but only when that can be *known*.
+ *
+ * An MCP server is launched by the harness, not by us, and none of the harnesses
+ * here export the session id to the child process. So there are exactly two
+ * honest sources:
+ *
+ *   1. `RAKKO_MEMO_SESSION_KEY`, set by whatever launched us - an explicit fact
+ *   2. nothing
+ *
+ * What this deliberately does NOT do is guess from "which session in this project
+ * was touched most recently". Measured on a real project: three sessions in the
+ * same directory, two of them a minute apart. Publishing the wrong one would
+ * expose a conversation the user never chose and attribute it to the wrong task -
+ * the exact class of silent error this project exists to avoid.
+ *
+ * So when the key is unknown, the caller is told, and given candidates to choose
+ * from rather than a guess.
+ */
+function thisSessionKey() {
+  const fromEnv = process.env.RAKKO_MEMO_SESSION_KEY
+  return typeof fromEnv === 'string' && fromEnv.includes(':') ? fromEnv : null
+}
+
+/** Sessions in the server's working directory, newest first - candidates, not an
+ * answer. Used only to let the caller pick. */
+function candidateSessions(limit = 5) {
+  const here = process.cwd()
+  const key = projectKey(here)
+  return store
+    .list()
+    .filter((s) => s.cwd && projectKey(s.cwd) === key)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, limit)
+}
+
+/**
+ * One session's layers, as text.
+ *
+ * Absent layers are named rather than omitted. "No archive" and "not mentioned"
+ * are different facts, and an agent that sees only the layers that exist would
+ * reasonably conclude the session always had them.
+ */
+function renderSessionView(view) {
+  const lines = []
+  // A title is a session's first line, which may itself be a pasted document: it
+  // can contain newlines and run to thousands of characters. Printed raw it
+  // breaks the indentation of every line after it, so the layer lines would read
+  // as part of the title.
+  const title = view.title ? String(view.title).replace(/\s+/g, ' ').trim() : ''
+  const shortTitle = title.length > 100 ? `${title.slice(0, 99)}…` : title
+  lines.push(`- ${view.key}  [${view.stage}]${shortTitle ? `  ${shortTitle}` : ''}`)
+  if (view.cwd) lines.push(`    cwd: ${view.cwd}`)
+
+  if (view.archive.present) {
+    const kb = (view.archive.bytes / 1024).toFixed(1)
+    const turns = view.archive.turns ?? '?'
+    lines.push(`    archive:    ${turns} turns, ${kb} KB, ${view.archive.archivedAt}`)
+  } else {
+    lines.push('    archive:    none - no verbatim transcript was ever written')
+  }
+
+  if (view.compressed.present) {
+    const stale = view.compressed.stale ? '  (STALE: the transcript changed since it was compressed)' : ''
+    lines.push(`    compressed: ${view.compressed.layers} layer(s), ${view.compressed.compressedAt}${stale}`)
+  } else {
+    lines.push('    compressed: none - never summarised')
+  }
+
+  if (view.wiki.present) {
+    const mentions = view.wiki.mentionsSession ? 'mentions this session' : 'does NOT mention this session'
+    lines.push(`    wiki:       ${view.wiki.file} (${mentions})`)
+  } else {
+    lines.push('    wiki:       none - no project page')
+  }
+
+  if (view.transfer.sent) {
+    const t = view.transfer.latest
+    lines.push(`    transfer:   ${t.target ?? '?'} / ${t.tier ?? '?'} at ${t.at ?? '?'}`)
+  } else {
+    lines.push('    transfer:   never sent')
+  }
+  return lines.join('\n')
+}
 
 /**
  * Render one archived part for the agent.
@@ -397,6 +773,30 @@ const TOOLS = [
  * is ~170 KB, and pasting it into a tool result would waste the very context
  * budget the agent is trying to protect.
  */
+/**
+ * One `## heading` section of a page, or the whole page when no section is asked.
+ *
+ * An unknown section returns the list of headings that do exist rather than an
+ * empty string: a caller who guessed the name wrong needs to know that, and an
+ * empty result reads as "the page says nothing about it".
+ */
+function pickSection(text, section) {
+  if (!section) return text
+  const wanted = String(section).replace(/^#+\s*/, '').trim()
+  const lines = String(text).split('\n')
+  const start = lines.findIndex((line) => line.trim() === `## ${wanted}`)
+  if (start === -1) {
+    const headings = lines.filter((l) => l.startsWith('## ')).map((l) => l.slice(3).trim())
+    return `no section "${wanted}". Sections present: ${headings.join(' / ') || '(none)'}`
+  }
+  const out = [lines[start]]
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith('## ')) break
+    out.push(lines[i])
+  }
+  return out.join('\n').trimEnd()
+}
+
 function renderArchivedPart(part) {
   if (!part || typeof part !== 'object') return ''
   if (part.kind === 'attachment') {

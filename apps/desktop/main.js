@@ -16,6 +16,7 @@ import { buildPacket } from '../../src/packet.js'
 import { Summarizer } from '../../src/summarizer.js'
 import { inject } from '../../src/inject.js'
 import { wikiPointer } from '../../src/pointer.js'
+import { createMirror } from '../../src/mirror.js'
 import { resolveHotkey } from './hotkey.js'
 
 // main.js lives at apps/desktop/, so the project root is two levels up.
@@ -31,6 +32,7 @@ let server = null
 let win = null
 let tray = null
 let baseUrl = null
+let mirror = null
 
 // A single instance keeps one tray and one hotkey registration.
 if (!app.requestSingleInstanceLock()) {
@@ -55,6 +57,23 @@ async function main() {
   }
   baseUrl = `http://${HOST}:${PORT}`
   store.start()
+
+  // Keep published sessions current.
+  //
+  // Only published sessions are read, and there is normally a handful - this is
+  // not a second full scan. `turnsFor` returns null for a session the harness no
+  // longer reports, which is how the loop distinguishes "gone" from "empty".
+  mirror = createMirror({
+    config,
+    intervalMs: config.publish?.intervalMs ?? 15000,
+    turnsFor: (session) => {
+      const key = `${session.harness}:${session.id}`
+      if (!store.byKey.get(key)) return null
+      return store.turnsFor(key, { maxTurns: Infinity }) || []
+    },
+    log: (message) => log(`mirror: ${message}`),
+  })
+  mirror.start()
 
   createTray()
   registerHotkey()
@@ -84,6 +103,10 @@ function listen(srv, port, host) {
 
 function teardown() {
   globalShortcut.unregisterAll()
+  // Stopped explicitly: the interval is unref'd so it would not hold the process
+  // open anyway, but a cycle mid-write should be given the chance to finish rather
+  // than being killed with the process.
+  mirror?.stop()
   store?.stop()
   server?.close()
 }

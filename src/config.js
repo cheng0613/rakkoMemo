@@ -43,6 +43,16 @@ export const DEFAULT_CONFIG = {
     codex: { enabled: false, bin: 'codex' },
     file: { enabled: true, clipboard: true },
   },
+  // Published sessions: the ones another agent may subscribe to.
+  //
+  // Separate from `archive` on purpose. The archive holds everything that was ever
+  // handed off; `published` holds only what an A-side agent explicitly chose to
+  // expose, and the mirror loop polls just those. Conflating them would mean the
+  // loop had to watch every session, which is what made the panel slow.
+  publish: {
+    dir: null, // null = <data dir>/published
+    intervalMs: 15000,
+  },
   // Used only by `rakko-memo verify`: which MCP server the tested agent is
   // given, and how long each model call may take.
   verify: {
@@ -64,7 +74,7 @@ export function loadConfig(root) {
       throw new Error(`relay.config.json is not valid JSON: ${err.message}`)
     }
 
-    for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject', 'verify']) {
+    for (const section of ['summarizer', 'packet', 'wiki', 'archive', 'inject', 'verify', 'publish']) {
       if (!user[section] || typeof user[section] !== 'object') continue
       for (const [key, value] of Object.entries(user[section])) {
         if (key.startsWith('$')) continue
