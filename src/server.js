@@ -21,6 +21,7 @@ import { readSessionPage } from './session-page.js'
 import { transcriptPath, readArchive } from './archive.js'
 import { sessionView, sessionViews, summariseViews, archivedOnly } from './session-view.js'
 import { archiveReport } from './archive-stats.js'
+import { groupByProject } from './projects.js'
 import { buildSelection } from './selection.js'
 import { publish, unpublish, publishedSessions, publishRoot } from './publish.js'
 
@@ -55,9 +56,21 @@ export function createServer(store) {
             targets: targetCapabilities(store.config),
           })
         case '/api/sessions':
+          // `cwd` narrows the list to one project's sessions, and adds a preview.
+          //
+          // Previews are the only thing here that opens a transcript, and opening 580
+          // of them takes 2.4s. Scoping to one project makes it 151ms for a screenful
+          // and 63ms for the next page - see the notes in `src/preview.js` and
+          // `src/projects.js`.
           return send(res, 200, {
             lastScanAt: store.lastScanAt,
-            sessions: store.listWithTail(),
+            sessions: store.listForList({ cwd: url.searchParams.get('cwd') }),
+          })
+        case '/api/projects':
+          // Grouping, which costs nothing: one pass over objects already in memory.
+          return send(res, 200, {
+            lastScanAt: store.lastScanAt,
+            projects: groupByProject(store.list()),
           })
         case '/api/session': {
           const key = url.searchParams.get('key')

@@ -8,7 +8,7 @@
     "maxFiles": 1
   },
   "sessions": {
-    "sql": "SELECT id, title, working_dir, model, agent_kind, status, context_tokens, context_window, total_token_usage, total_cost_usd, summary, sdk_session_id, parent_session_id, active_turn_pid, active_turn_started_at, last_turn_ended_at, created_at, updated_at, last_activity_at FROM sessions WHERE hidden_at IS NULL ORDER BY COALESCE(last_activity_at, updated_at) DESC LIMIT 200",
+    "sql": "SELECT id, title, working_dir, model, agent_kind, status, context_tokens, context_window, total_token_usage, total_cost_usd, summary, list_preview, list_preview_role, list_message_count, sdk_session_id, parent_session_id, active_turn_pid, active_turn_started_at, last_turn_ended_at, created_at, updated_at, last_activity_at FROM sessions WHERE hidden_at IS NULL ORDER BY COALESCE(last_activity_at, updated_at) DESC LIMIT 200",
     "map": {
       "id": "id",
       "title": "title",
@@ -23,7 +23,10 @@
       "externalId": "sdk_session_id",
       "parentId": "parent_session_id",
       "updatedAt": "last_activity_at",
-      "createdAt": "created_at"
+      "createdAt": "created_at",
+      "listPreview": "list_preview",
+      "listPreviewRole": "list_preview_role",
+      "listMessageCount": "list_message_count"
     },
     "countSql": "SELECT session_id AS id, COUNT(*) AS turns FROM messages GROUP BY session_id"
   },
