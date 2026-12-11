@@ -120,3 +120,35 @@ claim that was wrong by an order of magnitude:
 ```
 
 这不是为了好看。**写下"我数过了"，下次就会真的去数。**
+
+## 界面改动要截图验证
+
+上面那条"先读实现"还有一个界面版的推论：**读代码不足以判断界面对不对。**
+
+设置页的详情行全部空白，原因不是逻辑错，是 `span(class)` 只接一个参数，
+多传的第二参数被静默丢弃——不报错、不警告，代码看上去完全正常。是截图看出来的。
+
+看一次只需要两条命令：
+
+```bash
+node bin/rakko-memo.js serve --port 4400 &
+"/c/Users/chiaki/AppData/Local/ms-playwright/chromium-1247/chrome-win64/chrome.exe" \
+  --headless --disable-gpu --no-sandbox --hide-scrollbars \
+  --window-size=1400,900 \
+  --screenshot='C:\...\shots\x.png' \
+  --virtual-time-budget=9000 'http://127.0.0.1:4400/#settings'
+```
+
+`#settings` 可以直接打开设置页，不用模拟点击。
+
+**不要为此引入浏览器测试框架。** 试过一次：用 DevTools 协议驱动无头 Chromium
+断言 DOM，三个测试各要一次冷启动，在本机 90 秒超时，改成单例复用也没有稳定下来。
+为一个静默丢弃参数的问题引入一套依赖注入、端口管理和 WS 协议的测试设施，成本和
+它挡住的风险不成比例。
+
+**截图是人工验证，不是回归保护。** 它能回答"现在对不对"，不能回答"以后错没"。所以
+能用的静态检查还是要有（`test/ui-styles.test.js` 里那条"helper 不能多传参数"），
+但它只能挡住它认识的那一种形状——这次就是因为先写成了静态检查，才发现启发式判据
+（"赋值给变量却从未填内容"）会误报六个正常变量。
+
+结论：**界面改动手动截一次图，把看到的结果写进提交信息。** 这不是自动化，是例行检查。

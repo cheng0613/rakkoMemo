@@ -1,6 +1,6 @@
 // Read-only HTTP API + dashboard. No writes to any harness database.
 
-import { envValue } from './paths.js'
+import { envValue, dataDir } from './paths.js'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -19,6 +19,7 @@ import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
 import { projectFacts } from './wiki.js'
 import { transcriptPath, readArchive } from './archive.js'
 import { sessionView, sessionViews, summariseViews, archivedOnly } from './session-view.js'
+import { archiveReport } from './archive-stats.js'
 import { buildSelection } from './selection.js'
 import { publish, unpublish, publishedSessions, publishRoot } from './publish.js'
 
@@ -86,6 +87,34 @@ export function createServer(store) {
               text: renderTurn(turn),
               parts: turn.parts,
             })),
+          })
+        }
+        case '/api/settings': {
+          // Everything the settings screen shows, from what already exists.
+          //
+          // No new state: the harness probes, target capabilities and summariser
+          // check are the same answers `/api/health` gives, and the storage figures
+          // come from `archiveReport`, which the CLI has used all along. A settings
+          // page that computed its own numbers would be a second opinion about the
+          // same facts.
+          //
+          // Read-only. Changing any of this means editing relay.config.json, which
+          // is deliberate: it holds an API key, and a web form writing to it would
+          // put a credential behind a click.
+          const archive = archiveReport(store.config)
+          return send(res, 200, {
+            harnesses: store.harnessStatus(),
+            targets: targetCapabilities(store.config),
+            summarizer: summarizerReady(store.config),
+            // Where the data is, so the reader can find it. `dataDir` resolves the
+            // same way the rest of the app does.
+            dataDir: dataDir(store.config),
+            archive: {
+              root: archive.root,
+              exists: archive.exists,
+              totals: archive.totals,
+              warnings: archive.warnings,
+            },
           })
         }
         case '/api/clients': {

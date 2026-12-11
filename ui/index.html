@@ -16,6 +16,7 @@
       <button id="lib-open" title="查看所有会话（含已归档）">会话库</button>
       <button id="refresh" title="重新扫描">刷新</button>
       <button id="sources-toggle" title="会话来源与正在运行的客户端" aria-expanded="false">来源</button>
+      <button id="settings-open" title="来源、目标能力、模型与存储">设置</button>
     </header>
 
     <!-- Sources and listening clients.
@@ -44,6 +45,23 @@
         </div>
       </article>
     </main>
+
+    <!-- Settings. Every figure here comes from /api/settings, which reports what
+         already exists - harness probes, target capabilities, the summariser check
+         and the archive totals the CLI has always produced. Nothing here is
+         editable: the file holds an API key, and a form writing to it would put a
+         credential behind a click. The screen's job is to say what is on and, when
+         something is off, what would turn it on. -->
+    <section id="settings" hidden>
+      <div class="set-bar">
+        <strong>设置</strong>
+        <span class="muted">平时不需要来这里。换模型、接新来源时才用。</span>
+        <div class="spacer"></div>
+        <span id="set-scan" class="muted"></span>
+        <button id="settings-close">返回</button>
+      </div>
+      <div id="settings-body" class="set-body"></div>
+    </section>
 
     <!-- The session library. Unlike the live list on the left, this shows every
          session rakko-memo knows about, including ones the harness has deleted or

@@ -78,6 +78,28 @@ button.warn { border-color: var(--warn); color: var(--warn); }
 .job-stage.running .job-mark { color: var(--accent); }
 .job-stage.failed { color: var(--bad); }
 
+/* --------------------------------------------------------------- settings */
+
+/* Same shape as the batch and library views: a bar, then a scrolling body. */
+#settings { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px 16px 0; }
+/* The global [hidden] rule already covers this; kept explicit because matching
+   the other two panels makes the pattern greppable. */
+#settings[hidden] { display: none; }
+.set-bar { display: flex; align-items: baseline; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.set-body { flex: 1; overflow: auto; padding: 14px 0 24px; max-width: 720px; }
+.set-sec { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+.set-sec h4 { margin: 0 0 3px; font-size: 13px; font-weight: 600; }
+.set-note { color: var(--muted); font-size: 12px; margin: 0 0 10px; line-height: 1.55; }
+.set-note.warn { color: var(--warn); margin-top: 10px; margin-bottom: 0; }
+.set-row { display: flex; align-items: baseline; gap: 12px; padding: 7px 0; border-top: 1px solid var(--line); }
+.set-row:first-of-type { border-top: 0; }
+.set-row-t { flex: 1; min-width: 0; }
+.set-row-t b { display: block; font-size: 12.5px; font-weight: 500; }
+.set-row-d { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; word-break: break-all; }
+.set-pill { flex: none; font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
+.set-pill.ok { color: var(--ok); }
+.set-pill.warn { color: var(--warn); }
+
 /* The pane before a session is chosen. It is the largest area in the window, so
    it answers the question the app exists for rather than saying "pick one". */
 .welcome { padding: 28px 24px; max-width: 620px; }

@@ -29,6 +29,10 @@ const state = {
   // transcript and from the map, which are different renderers.
   tray: [],
   trayOpen: false,
+  // Whether the settings view holds the screen. Declared with the rest of the
+  // view state because `syncViews` reads it, and a `const` further down would be
+  // in the temporal dead zone when the first view opens.
+  settings: { open: false },
 }
 
 const $ = (id) => document.getElementById(id)
@@ -1788,14 +1792,33 @@ function renderBatchResult(result, target) {
   el.replaceChildren(box)
 }
 
+/**
+ * Which full-screen view is open, if any.
+ *
+ * Three views can take the whole window: batch, library, settings. Each used to
+ * work out for itself whether `main` should be hidden, and each knew about exactly
+ * one of the others - so opening settings with the library behind it left two
+ * panels visible at once, and `main` hidden for the wrong reason. One function
+ * owns the answer, and the callers ask it instead of guessing.
+ */
+function syncViews() {
+  const anyOpen = batch.open || library.open || settings.open
+  document.querySelector('main').hidden = anyOpen
+  $('batch').hidden = !batch.open
+  $('library').hidden = !library.open
+  $('settings').hidden = !settings.open
+  $('mode').textContent = batch.open ? '返回面板' : '批量转接'
+  $('lib-open').textContent = library.open ? '返回面板' : '会话库'
+}
+
 function setBatchOpen(open) {
   batch.open = open
-  $('batch').hidden = !open
-  document.querySelector('main').hidden = open || library.open
-  $('mode').textContent = open ? '返回面板' : '批量转接'
-  // Opening batch closes the library: both take the whole screen, and leaving one
-  // open behind the other makes "返回面板" land somewhere the user did not ask for.
-  if (open && library.open) setLibraryOpen(false)
+  // Only one of the three can hold the screen.
+  if (open) {
+    library.open = false
+    settings.open = false
+  }
+  syncViews()
   if (open) loadCandidates().catch((err) => {
     $('batch-groups').replaceChildren(pad(`无法加载: ${err.message}`))
   })
@@ -2040,14 +2063,180 @@ function libTag(label, kind) {
 
 function setLibraryOpen(open) {
   library.open = open
-  $('library').hidden = !open
-  document.querySelector('main').hidden = open || batch.open
-  $('lib-open').textContent = open ? '返回面板' : '会话库'
-  // The two full-screen views are alternatives, not layers: leaving batch open
-  // behind the library would make "返回面板" land somewhere unexpected.
-  if (open && batch.open) setBatchOpen(false)
+  if (open) {
+    batch.open = false
+    settings.open = false
+  }
+  syncViews()
   if (open) loadLibrary()
 }
+
+/* ----------------------------------------------------------------- settings */
+
+/**
+ * Settings: what is on, and for what is off, what would turn it on.
+ *
+ * Nothing here is editable on purpose. All of it lives in relay.config.json, which
+ * holds an API key - a form writing to that file would put a credential behind a
+ * click. So the screen's job is narrower and more useful: say what is connected,
+ * and when something is not, name the thing to add.
+ *
+ * The capability rows are the part that earns this screen. Running the app for the
+ * first time, all five targets reported 只能粘贴, and there was nowhere that said
+ * why or what would change it - the info existed in `targetCapabilities` and was
+ * only visible after a handoff had already fallen back to a file.
+ */
+function bytesLabel(n) {
+  if (!n) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+function renderSettings(data) {
+  const body = $('settings-body')
+  body.replaceChildren()
+
+  const section = (title, note) => {
+    const box = div('set-sec')
+    const h = document.createElement('h4')
+    h.textContent = title
+    box.append(h)
+    if (note) {
+      const p = div('set-note')
+      p.textContent = note
+      box.append(p)
+    }
+    body.append(box)
+    return box
+  }
+
+  const row = (parent, { name, detail, status, tone }) => {
+    const r = div('set-row')
+    const t = div('set-row-t')
+    const b = document.createElement('b')
+    b.textContent = name
+    // `span(class)` takes only a class name - a second argument is silently
+    // ignored, which is how every detail line here came out blank on the first
+    // run. Set the text on the element instead of trusting the helper's arity.
+    const d = span('set-row-d')
+    d.textContent = detail || ''
+    t.append(b, d)
+    const s = span(`set-pill ${tone || ''}`)
+    s.textContent = status
+    r.append(t, s)
+    parent.append(r)
+  }
+
+  // Sources. `ok: false` is a harness whose storage could not be parsed, which is
+  // the one thing a settings screen must not hide.
+  const sources = section('会话来源', '这里只是读它们的存储，从不写入。')
+  for (const h of data.harnesses) {
+    row(sources, {
+      name: h.name || h.id,
+      detail: h.ok ? `${h.sessions} 个会话 · ${h.storage}` : h.error || '读不到',
+      status: h.ok ? '已连接' : '不可读',
+      tone: h.ok ? 'ok' : 'warn',
+    })
+  }
+
+  // Targets. This is the section that answers "why did it ask me to paste".
+  const targets = section(
+    '交给的目标',
+    '能自动新建会话的直接送进去；不能的会写文件并复制到剪贴板，你粘贴一次。',
+  )
+  for (const [id, cap] of Object.entries(data.targets)) {
+    row(targets, {
+      name: id,
+      detail: cap.auto ? `自动 · ${cap.tier}` : cap.reason || `只能粘贴 · ${cap.tier}`,
+      status: cap.auto ? '自动' : '需粘贴',
+      tone: cap.auto ? 'ok' : 'warn',
+    })
+  }
+  const autoCount = Object.values(data.targets).filter((c) => c.auto).length
+  if (autoCount === 0) {
+    // Say the consequence rather than leaving the reader to infer it from five
+    // identical rows. This is the state on a fresh install.
+    const why = div('set-note warn')
+    why.textContent =
+      '还没有目标能自动接手。在 relay.config.json 的 inject 里开启你想用的那个（需要填可执行文件路径），重启后生效。'
+    targets.append(why)
+  }
+
+  // The model. `ready: false` is not a failure - the packet still gets built, just
+  // without a narrative - so it is labelled as degraded, not broken.
+  const model = section('压缩用的模型', '用来把会话压成能读的页。')
+  row(model, {
+    name: data.summarizer ? '已配置' : '没有配置',
+    detail: data.summarizer
+      ? '会调用模型写摘要，交接包里有叙述'
+      : '仍会归档原文、生成交接包，但没有叙述摘要',
+    status: data.summarizer ? '可用' : '降级',
+    tone: data.summarizer ? 'ok' : 'warn',
+  })
+
+  // Storage. These are the archive report's own totals, not a second opinion.
+  const store = section('存储', '原文不截断，按会话存档。')
+  row(store, {
+    name: '数据目录',
+    detail: data.dataDir,
+    status: data.archive.exists ? '已存在' : '未创建',
+    tone: data.archive.exists ? 'ok' : 'warn',
+  })
+  const t = data.archive.totals
+  row(store, {
+    name: '归档',
+    detail: `${t.sessions} 个会话 · ${t.turns} 轮 · ${bytesLabel(t.transcriptBytes)}${t.blobCount ? ` · 附件 ${t.blobCount} 个 ${bytesLabel(t.blobBytes)}` : ''}`,
+    status: t.sessions > 0 ? '有记录' : '空',
+    tone: '',
+  })
+  if (t.orphanCount > 0) {
+    row(store, {
+      name: '无人引用的附件',
+      detail: `${t.orphanCount} 个 · ${bytesLabel(t.orphanBytes)}，没有被任何会话引用`,
+      status: '可清理',
+      tone: 'warn',
+    })
+  }
+
+  for (const warning of data.archive.warnings || []) {
+    const w = div('set-note warn')
+    w.textContent = warning
+    store.append(w)
+  }
+}
+
+async function loadSettings() {
+  const body = $('settings-body')
+  body.replaceChildren(pad('读取中…'))
+  try {
+    renderSettings(await getJson('/api/settings'))
+  } catch (err) {
+    body.replaceChildren(pad(`读不到设置: ${err.message}`))
+  }
+}
+
+function setSettingsOpen(open) {
+  settings.open = open
+  if (open) {
+    batch.open = false
+    library.open = false
+  }
+  syncViews()
+  if (open) loadSettings()
+}
+
+$('settings-open').onclick = () => setSettingsOpen(!settings.open)
+$('settings-close').onclick = () => setSettingsOpen(false)
+
+// `#settings` opens the view directly. It makes the screen linkable - useful when
+// reporting a problem, and it is what a screenshot test needs to reach it without
+// synthesising a click.
+function honorHash() {
+  if (location.hash === '#settings') setSettingsOpen(true)
+}
+window.addEventListener('hashchange', honorHash)
+honorHash()
 
 $('lib-open').onclick = () => setLibraryOpen(!library.open)
 $('lib-search').oninput = (e) => { library.search = e.target.value; renderLibrary() }

@@ -68,3 +68,39 @@ test('the sources panel has a toggle, so hiding it does not hide a failure', () 
   assert.match(app, /sources-toggle'\)\.onclick/, 'the toggle must be wired')
   assert.match(app, /bad > 0 \?/, 'the toggle must report unreadable sources')
 })
+
+// `span(class)` and `div(class)` take a class name, not content. Calling them with
+// a second argument silently drops it - no error, no warning, just a blank
+// element. Every detail line on the settings screen came out empty this way, and
+// the only reason it was caught is that a screenshot was taken.
+test('no helper is called with more arguments than it accepts', () => {
+  const app = fs.readFileSync(path.join(process.cwd(), 'ui', 'app.js'), 'utf8')
+  // One-argument helpers, defined in app.js. If one gains a second parameter, the
+  // definition check below fails and this list has to be updated deliberately.
+  const helpers = ['span', 'div']
+  for (const name of helpers) {
+    const definition = app.match(new RegExp(`function ${name}\\(([^)]*)\\)`))
+    assert.ok(definition, `${name} must still exist`)
+    assert.equal(
+      definition[1].trim().split(',').filter(Boolean).length,
+      1,
+      `${name} is expected to take exactly one argument (a class name)`,
+    )
+    // Any call with a comma before the closing paren is passing content.
+    const misused = [...app.matchAll(new RegExp(`\\b${name}\\(\\s*[^)]*,`, 'g'))]
+    assert.deepEqual(
+      misused.map((m) => m[0]),
+      [],
+      `${name}() takes only a class name; set textContent on the result instead`,
+    )
+
+  }
+})
+
+test('the settings screen shows a reason for every target that cannot act on its own', () => {
+  // Five identical "需粘贴" rows, with no explanation, is what the first run looked
+  // like. The capability check already knows the reason; the screen must show it.
+  const app = fs.readFileSync(path.join(process.cwd(), 'ui', 'app.js'), 'utf8')
+  assert.match(app, /cap\.reason/, 'a manual target must show why')
+  assert.match(app, /还没有目标能自动接手/, 'the all-manual case must be named, not inferred')
+})
