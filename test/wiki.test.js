@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { writeWiki, writeIndex, readWiki, wikiRoot, projectSlug } from '../src/wiki.js'
+import { writeWiki, writeIndex, readWiki, wikiRoot, projectSlug, renderProjectPage } from '../src/wiki.js'
 
 function tempWiki() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionbus-wiki-'))
@@ -284,4 +284,34 @@ test('mangled text inside a user turn is also skipped', () => {
   })
   const page = fs.readFileSync(result.projectFile, 'utf8')
   assert.ok(!page.includes('鐩爣'))
+})
+
+test('a Chinese project directory produces a readable slug, not a row of underscores', () => {
+  // `\w` is ASCII-only. Measured on a real project directory named
+  // 新项目实施方案决策群-870f92d0-..., the slug was `__________-870f92d0-...`: every
+  // Chinese project collided on `safe` and only the hash told them apart.
+  const slug = projectSlug('C:/x/dialogues/新项目实施方案决策群-870f92d0-3d79')
+  assert.match(slug, /新项目实施方案决策群/)
+  assert.ok(!/^_+/.test(slug), `slug must not start with underscores: ${slug}`)
+  assert.match(slug, /-3d79$|-[0-9a-z]+$/, 'the hash suffix still separates same-named projects')
+})
+
+test('a title carrying the truncation tail is cleaned in the page and its links', () => {
+  // A title that is the session's first line arrives as `… (+8760 chars)`, which
+  // reads as part of the name in the H1, the front matter and every link.
+  const noisy = {
+    harness: 'pi',
+    id: 's1',
+    title: 'A very long first line that was cut… (+8760 chars)',
+    cwd: 'C:/proj',
+  }
+  const page = renderProjectPage({
+    session: noisy,
+    turns: [turn('user', [{ kind: 'user', text: 'hello' }])],
+    summary: null,
+    packet: null,
+    previous: null,
+  })
+  assert.ok(!page.includes('(+8760 chars)'), 'the tail must not reach the page')
+  assert.match(page, /^# A very long first line that was cut$/m)
 })

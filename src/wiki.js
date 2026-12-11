@@ -31,6 +31,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
 import { projectKey } from './project.js'
+import { cleanRelatedTitle } from './packet.js'
 import { writeSessionPage, sessionPageDir } from './session-page.js'
 
 /**
@@ -47,7 +48,16 @@ export function projectSlug(cwd) {
   // repository shard held eighty.
   const normalized = projectKey(cwd)
   const base = path.basename(normalized) || 'root'
-  const safe = base.replace(/[^\w.-]/g, '_').slice(0, 40)
+  // `\w` is ASCII-only, so replacing everything else turned a Chinese directory
+  // name into a row of underscores - every such project got the same `safe`, and
+  // only the hash told them apart. Human-readable names are the point of the
+  // slug, so unicode letters and digits are kept and only path-hostile
+  // characters are replaced.
+  const safe =
+    base
+      .replace(/[^\p{L}\p{N}._-]+/gu, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40) || 'project'
   // Short hash of the full key keeps two projects with the same basename apart
   // without putting the whole path in the filename.
   let hash = 2166136261
@@ -88,10 +98,14 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
     for (const id of new Set(others)) body.push(`earlier_session: ${id}`)
     body.push(`sessions_merged: ${countSessions(priorText, session.id)}`)
   }
-  if (session.title) body.push(`title: ${JSON.stringify(session.title)}`)
+  // The page's own title is cleaned like every other surface. Left raw, a session
+  // whose title is its first line shows `… (+8760 chars)` as part of the name - in
+  // the front matter, the H1, and every link to this page.
+  const pageTitle = cleanRelatedTitle(session.title)
+  if (pageTitle) body.push(`title: ${JSON.stringify(pageTitle)}`)
   body.push('---', '')
 
-  body.push(`# ${session.title || path.basename(session.cwd || 'unknown')}`, '')
+  body.push(`# ${pageTitle || path.basename(session.cwd || 'unknown')}`, '')
 
   // A wiki page outlives the session that wrote it. Without this marker, a
   // stale page is indistinguishable from a current one and every new agent is
@@ -633,14 +647,17 @@ function listSessionPagesForProject(config, cwd, session) {
     const stored = /^project:\s*(.+)$/m.exec(text)?.[1]?.trim()
     const harness = /^harness:\s*(.+)$/m.exec(text)?.[1]?.trim()
     const id = /^session:\s*(.+)$/m.exec(text)?.[1]?.trim()
-    const title = /^title:\s*(.+)$/m.exec(text)?.[1]?.trim()
+    // Stripped the same way the "related sessions" list does it: a title that is
+    // the session's first line carries a "… (+9189 chars)" tail, which reads as
+    // part of the name and tells the reader nothing.
+    const title = cleanRelatedTitle(/^title:\s*(.+)$/m.exec(text)?.[1]?.trim()?.replace(/^"|"$/g, '') ?? null)
     // A page with no project field cannot be attributed, so it is left out
     // rather than guessed into this project.
     if (!stored || !wanted || projectKey(stored) !== wanted) continue
     out.push({
       file: entry,
       key: `${harness ?? '?'}:${id ?? '?'}`,
-      title: title ? title.replace(/^"|"$/g, '') : null,
+      title,
       // The session being written now sorts first: this page is about it.
       current: harness === session.harness && id === session.id,
     })

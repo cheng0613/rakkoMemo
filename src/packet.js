@@ -676,7 +676,7 @@ function renderRelated(session, related) {
  * it tells the agent nothing and looks like part of the name. A title that is
  * only a mangled packet or a placeholder is dropped rather than shown.
  */
-function cleanRelatedTitle(title) {
+export function cleanRelatedTitle(title) {
   if (typeof title !== 'string') return null
   let text = title
     .replace(/\s*(?:\.\.\.|…)\s*\(\+?\d+ chars\)\s*$/i, '')
