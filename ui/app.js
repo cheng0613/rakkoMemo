@@ -1,6 +1,7 @@
 // Dashboard client. Polls the read-only API; renders sessions and transcripts.
 
 import { renderMarkdown } from './markdown.js'
+import { classifySources, emptyCase } from './empty-state.js'
 
 const POLL_MS = 4000
 const STATE_LABELS = {
@@ -1445,13 +1446,116 @@ function ago(ts) {
  *
  * Called on every poll and re-counted, so it cannot drift from the list beside it.
  */
+
+/**
+ * The pane when there are no sessions.
+ *
+ * One sentence used to cover every case - "还没读到会话。检查「来源」里有没有可读的
+ * harness" - and that is wrong for all of them, because the cases need different
+ * things done:
+ *
+ *   unreadable   a source was found but its storage could not be parsed. Something
+ *                is there and it is broken. The error is the useful part, and it
+ *                is already reported by `harnessStatus`.
+ *   absent       a source was looked for and not found. That is normal on a machine
+ *                where the agent was never installed, and the fix is to use that
+ *                agent once - not to fix anything.
+ *   empty        sources read fine and hold nothing. Newly installed, most likely.
+ *
+ * All three are checked here rather than by the server, because the answer comes
+ * from `state.harnesses`, which the poll already carries.
+ */
+function renderEmptyState() {
+  const el = $('welcome')
+  el.replaceChildren()
+
+  const harnesses = state.harnesses || []
+  const { unreadable, absent, readable } = classifySources(harnesses)
+  // Which case this is decided in one place - `empty-state.js` - rather than by the
+  // order of the branches below, so "is a broken source worse than a missing one"
+  // has one answer instead of two.
+  const situation = emptyCase(harnesses)
+
+  const h2 = document.createElement('h2')
+  const lead = document.createElement('p')
+  lead.className = 'welcome-lead'
+
+  if (situation === 'no-manifests') {
+    h2.textContent = '还没有 manifest'
+    lead.textContent =
+      'rakko-memo 靠 manifests/ 里的描述去读每个 Agent 的存储。这份安装里一个都没有，所以它不知道该去哪里找。'
+    el.append(h2, lead)
+    return
+  }
+
+  if (situation === 'unreadable') {
+    // Something is there and cannot be read. Naming it matters more than a count:
+    // "3 sources unreadable" leaves the reader to open a panel and guess.
+    h2.textContent = '来源读不到'
+    lead.textContent = '下面的来源找到了，但解析失败。这通常意味着它的存储格式变了，需要更新对应的 manifest。'
+    el.append(h2, lead)
+    const list = div('empty-list')
+    for (const h of unreadable) {
+      const row = div('empty-row bad')
+      const name = document.createElement('b')
+      name.textContent = h.name || h.id
+      const why = span('empty-why')
+      why.textContent = h.error
+      row.append(name, why)
+      list.append(row)
+    }
+    el.append(list)
+    const more = document.createElement('p')
+    more.className = 'welcome-lead'
+    more.textContent = '完整的路径和说明在「来源」里。'
+    el.append(more)
+    return
+  }
+
+  if (situation === 'absent') {
+    // Every source was looked for and not found. Nothing is broken.
+    h2.textContent = '还没找到任何会话'
+    lead.textContent =
+      'rakko-memo 去这 %d 个地方找过，都是空的。它读了才有会话，所以用一次某个 Agent，再回来刷新就行。'
+      .replace('%d', String(harnesses.length))
+    el.append(h2, lead)
+    const list = div('empty-list')
+    for (const h of absent) {
+      const row = div('empty-row')
+      const name = document.createElement('b')
+      name.textContent = h.name || h.id
+      const why = span('empty-why')
+      // The path is the useful part here: it is where the reader would have to look
+      // to confirm the agent has ever run. `lookedIn` is the expanded pattern -
+      // `{appData}` names nobody's folder, so the template is not a place to go and
+      // check. Falls back to the template so an older response still says something.
+      const where = (h.lookedIn && h.lookedIn.length ? h.lookedIn : h.paths || []).join('  ')
+      why.textContent = where.replace(/\{home\}/g, '~').slice(0, 140)
+      why.title = where
+      row.append(name, why)
+      list.append(row)
+    }
+    el.append(list)
+    const hint = document.createElement('p')
+    hint.className = 'welcome-lead'
+    hint.textContent = '装好一个 Agent 并说上一句话，下次刷新就会出现。'
+    el.append(hint)
+    return
+  }
+
+  // Sources read fine and hold nothing.
+  h2.textContent = '来源已连上，还没有会话'
+  lead.textContent = `${readable.map((h) => h.name || h.id).join('、')} 都读通了，但里面还没有对话。`
+  el.append(h2, lead)
+}
+
 function renderWelcome() {
   const el = $('welcome')
   if (!el) return
   const now = Date.now()
   const all = state.sessions
   if (all.length === 0) {
-    el.replaceChildren(pad('还没读到会话。检查「来源」里有没有可读的 harness。'))
+    renderEmptyState()
     return
   }
 

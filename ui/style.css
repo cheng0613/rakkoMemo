@@ -133,6 +133,26 @@ button.warn { border-color: var(--warn); color: var(--warn); }
    may be stale - worth keeping visually apart from the content it qualifies. */
 .md blockquote { margin: 0 0 12px; padding: 8px 12px; border-left: 2px solid var(--line); color: var(--muted); background: var(--panel); border-radius: 0 6px 6px 0; }
 
+/* What the pane says when there are no sessions. The rows name the source and why,
+   because "check the sources panel" leaves the reader to go and guess. */
+.empty-list { display: flex; flex-direction: column; gap: 6px; margin: 14px 0 16px; max-width: 560px; }
+.empty-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 11px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.empty-row b { flex: none; font-weight: 500; }
+.empty-why { flex: 1; min-width: 0; color: var(--muted); font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A source that was found and cannot be parsed. Coloured because it is the one
+   empty state that is a defect rather than a fact about a new machine. */
+.empty-row.bad { border-color: var(--warn); }
+.empty-row.bad .empty-why { color: var(--warn); }
+
 /* The pane before a session is chosen. It is the largest area in the window, so
    it answers the question the app exists for rather than saying "pick one". */
 .welcome { padding: 28px 24px; max-width: 620px; }

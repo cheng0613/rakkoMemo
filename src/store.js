@@ -14,7 +14,9 @@ import {
 import { classify } from './status.js'
 import { DEFAULT_CONFIG } from './config.js'
 import { discoverClients, correlate } from './clients.js'
+import path from 'node:path'
 import { displayTitle } from './title.js'
+import { expandPlaceholders } from './glob.js'
 import { createJobQueue } from './jobs.js'
 
 export class Store {
@@ -304,7 +306,14 @@ export class Store {
         id: manifest.id,
         name: manifest.name || manifest.id,
         storage: manifest.storage.type,
+        // The declared templates, unexpanded: `{appData}/Cindy/cindy-*.db`. Kept
+        // because they are what a manifest author compares against.
         paths: [].concat(manifest.storage.path),
+        // The same patterns resolved against this machine. This is what an empty
+        // screen has to show: `{appData}` is not a place the reader can go and look,
+        // and "where would it have been" is the question that tells them whether the
+        // agent has ever run here.
+        lookedIn: resolvedPatterns(manifest),
         notes: manifest.notes,
         ok: Boolean(probe.ok),
         error: probe.error || null,
@@ -312,6 +321,29 @@ export class Store {
       }
     })
   }
+}
+
+
+/**
+ * The manifest's storage patterns, expanded.
+ *
+ * `probe.files` is what was actually found, and it is empty in exactly the case
+ * where the reader needs to know where to look. Expanding the patterns answers that
+ * without reading anything, so the empty screen can say a real path.
+ *
+ * A pattern that cannot be expanded (an unknown placeholder) is passed through
+ * unchanged rather than dropped: a template string is still better than a blank.
+ */
+function resolvedPatterns(manifest) {
+  return [].concat(manifest.storage.path).map((pattern) => {
+    try {
+      // Normalised to this platform's separator: the manifest writes `/` inside a
+      // template, and a path that mixes both reads as two different places.
+      return expandPlaceholders(pattern).replace(/[\\/]+/g, path.sep)
+    } catch {
+      return pattern
+    }
+  })
 }
 
 /** Strip raw driver rows before sending a session over the wire. */
