@@ -1,6 +1,7 @@
 // Dashboard client. Polls the read-only API; renders sessions and transcripts.
 
 import { renderMarkdown } from './markdown.js'
+import { markTurns } from './transcript.js'
 import { classifySources, emptyCase } from './empty-state.js'
 
 const POLL_MS = 4000
@@ -350,7 +351,9 @@ function renderDetail(detail) {
   const nodes = [head]
   // The index is the turn's position, which is what `relay_archive(around=...)`
   // takes. Passing it through is what lets a picked fragment name its turn.
-  detail.turns.forEach((turn, index) => nodes.push(renderTurn(turn, index)))
+  for (const m of markTurns(detail.turns)) {
+    nodes.push(renderTurn(m.turn, m.index, m.folded))
+  }
   if (detail.turns.length === 0) nodes.push(pad('（这个会话没有可解析的转录）'))
   el.replaceChildren(...nodes)
   el.scrollTop = 0
@@ -903,7 +906,16 @@ function renderHandoffBar(detail) {
     option.value = target
     // Label the ones that need a human, so the choice is made before the
     // handoff runs, not discovered afterwards.
-    option.textContent = cap && !cap.auto ? `${target}（需手动粘贴）` : `${target}（自动）`
+    // An unknown capability is NOT "automatic".
+    //
+    // `cap` is undefined for a harness that has no entry in `targetCapabilities` -
+    // codebuddy, on this machine. The old label read `cap && !cap.auto ? manual :
+    // automatic`, so missing information fell through to "自动": the one claim that
+    // would make a user expect a session to appear on its own. Unknown has to read
+    // as unknown.
+    if (!cap) option.textContent = `${target}（未知，按粘贴处理）`
+    else if (!cap.auto) option.textContent = `${target}（需手动粘贴）`
+    else option.textContent = `${target}（自动）`
     select.append(option)
   }
 
@@ -915,7 +927,10 @@ function renderHandoffBar(detail) {
   const note = div('handoff-note')
   const showNote = () => {
     const cap = state.caps[select.value]
-    if (cap && !cap.auto) {
+    if (!cap) {
+      note.textContent = `还不知道 ${select.value} 能不能自动接手：没有它的注入配置。会按粘贴处理。`
+      note.hidden = false
+    } else if (!cap.auto) {
       note.textContent = `${cap.reason}。交接包会写好并复制到剪贴板，需要你在 ${select.value} 里新建会话后粘贴。`
       note.hidden = false
     } else if (cap) {
@@ -1078,26 +1093,67 @@ function describeHandoff(result) {
   return lines.join('\n')
 }
 
-function renderTurn(turn, index = null) {
-  const wrap = div('turn')
+const ROLE_LABELS = { user: '你', assistant: 'Agent', tool: '工具', system: '系统', meta: '元信息' }
+
+/**
+ * One turn.
+ *
+ * Two things changed here, both from screenshotting a real transcript:
+ *
+ *   - the header printed `USER` and the first part's tag printed `user`, saying the
+ *     same word twice on consecutive lines. The header names the speaker in words a
+ *     person reads; the part tag only appears when the turn has more than one part,
+ *     where it is distinguishing them rather than repeating.
+ *   - a turn that is entirely host preamble is folded. On this machine the first
+ *     turn of a Cindy session is 8,844 characters of `<cindy-extra-writable-
+ *     directories>` and group-chat boilerplate, so the first screen was machine text
+ *     and the user's own sentence was below the fold. `ui/transcript.js` decides; a
+ *     `<details>` means the text is one click away, never dropped.
+ */
+function renderTurn(turn, index = null, mark = false) {
+  const wrap = mark ? document.createElement('details') : div('turn')
+  wrap.className = 'turn'
+  if (mark) wrap.classList.add('folded')
   if (index !== null) wrap.dataset.turn = String(index)
-  const head = div('turn-head')
+
+  const head = mark ? document.createElement('summary') : div('turn-head')
+  head.className = 'turn-head'
   const role = span(`role ${turn.role}`)
-  role.textContent = turn.role
+  role.textContent = ROLE_LABELS[turn.role] || turn.role
   head.append(role)
+  if (mark) {
+    // The summary has to say what is inside, or folding it just hides the answer.
+    const what = span('folded-note')
+    what.textContent = `系统追加的前言 · ${((turn.parts || []).reduce((n, p) => n + (p.text?.length ?? 0), 0) / 1000).toFixed(1)}k 字符 · 展开`
+    head.append(what)
+  }
   if (turn.at) head.append(text(new Date(turn.at).toLocaleString()))
   wrap.append(head)
 
-  for (const part of turn.parts) {
+  const parts = turn.parts || []
+  const multi = parts.length > 1
+  parts.forEach((part, i) => {
     const box = div(`part ${part.kind}${part.error ? ' err' : ''}`)
-    const tag = span('tag')
-    tag.textContent = part.tool ? `${part.kind}:${part.tool}` : part.kind
-    box.append(tag)
+    // A tag only when it says something the header did not.
+    //
+    // Three rules, from reading a real transcript: a single-part turn repeats its
+    // own speaker in the header and below it (`AGENT` then `assistant`); a part with
+    // nothing in it has no body for a tag to introduce (`tool_call:ls` above an
+    // empty box); and an assistant part is the agent talking, which the header
+    // already said. Everything else keeps its tag, because there it is the only
+    // thing distinguishing one part from the next.
+    const speaks = part.kind === 'assistant' && turn.role === 'assistant'
+    const empty = String(partText(part) ?? '').trim() === ''
+    if (multi && !speaks && !empty) {
+      const tag = span('tag')
+      tag.textContent = part.tool ? `${part.kind}:${part.tool}` : part.kind
+      box.append(tag)
+    }
     const pre = document.createElement('pre')
     pre.textContent = partText(part)
     box.append(pre)
     wrap.append(box)
-  }
+  })
   return wrap
 }
 
@@ -2224,9 +2280,13 @@ function renderSettings(data) {
     )
     for (const client of data.clients) {
       const ports = (client.probes || []).map((p) => `:${p.port}`).join(' ')
+      // Not `client.sessions`. `correlate` fills that from the harness total, so
+      // two Cindy processes both reported "135 个会话" - the same 135, because it is
+      // the store they share, not what either one logged. A number that cannot be
+      // attributed to the row it is on is not a fact about that row.
       row(clients, {
         name: client.label,
-        detail: client.readable ? `${client.sessions} 个会话 · ${ports}` : `没有 manifest · ${ports}`,
+        detail: client.readable ? `manifest 已描述这个 harness · ${ports}` : `没有 manifest · ${ports}`,
         status: client.readable ? '可读' : '不可读',
         tone: client.readable ? 'ok' : 'warn',
       })

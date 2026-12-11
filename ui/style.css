@@ -153,6 +153,24 @@ button.warn { border-color: var(--warn); color: var(--warn); }
 .empty-row.bad { border-color: var(--warn); }
 .empty-row.bad .empty-why { color: var(--warn); }
 
+/* A turn whose text is all host preamble, folded behind a summary. The summary has
+   to say what is inside: folding without a label just hides the answer. */
+.turn.folded { padding: 0; border-color: transparent; background: transparent; }
+.turn.folded > summary {
+  cursor: pointer;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  list-style: none;
+}
+.turn.folded > summary::-webkit-details-marker { display: none; }
+.turn.folded > summary:hover { border-color: var(--muted); }
+.turn.folded[open] > summary { border-radius: 6px 6px 0 0; }
+.turn.folded > .part { border-top: 0; border-radius: 0; }
+.turn.folded > .part:last-child { border-radius: 0 0 6px 6px; }
+.folded-note { color: var(--muted); font-size: 11px; margin-left: 4px; }
+
 /* The pane before a session is chosen. It is the largest area in the window, so
    it answers the question the app exists for rather than saying "pick one". */
 .welcome { padding: 28px 24px; max-width: 620px; }
