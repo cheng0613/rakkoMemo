@@ -68,6 +68,47 @@ test('the overview is rendered as its own section, before the parts', () => {
   assert.ok(overviewAt < firstPartAt, 'the overview must come first: it is what the page is about')
 })
 
+test('headings inside the model\'s output are demoted, not promoted to page sections', () => {
+  // Measured on a real session: the overview opened with its own `## 目标`, printed
+  // at page level, so `## 总览` looked empty and `## 目标` looked like the page's own
+  // structure. A reader cannot tell which headings describe the conversation.
+  const withHeadings = compression({
+    overview: '## 目标\n\n评估两个项目的可行性。\n\n## 脉络\n\n1. 起点',
+  })
+  const text = renderSessionPage({ session: session(), compressed: withHeadings })
+
+  const lines = text.split('\n')
+  const overviewIndex = lines.indexOf('## 总览')
+  assert.ok(overviewIndex > -1)
+  // The next non-empty line must be content, not another page-level heading.
+  const next = lines[overviewIndex + 1]
+  assert.equal(next, '', 'a blank line separates the section heading from content')
+  assert.ok(
+    !/^##\s/.test(lines[overviewIndex + 2]),
+    `the overview's own headings must not be at page level: ${lines[overviewIndex + 2]}`,
+  )
+  // And they are still present, just deeper.
+  assert.match(text, /^#### 目标$/m)
+  assert.match(text, /^#### 脉络$/m)
+})
+
+test('a demoted heading never becomes an empty line', () => {
+  const deep = compression({ parts: [{ index: 0, startTurn: 0, endTurn: 3, turns: 4, chars: 10, text: '### 深层标题\n正文' }] })
+  const text = renderSessionPage({ session: session(), compressed: deep })
+  // ### -> #####, still a heading.
+  assert.match(text, /^##### 深层标题$/m)
+})
+
+test('a hash inside a fenced block is content, not a heading', () => {
+  // A pasted shell comment starts with `#`. Demoting it would corrupt the block.
+  const fenced = compression({
+    parts: [{ index: 0, startTurn: 0, endTurn: 1, turns: 2, chars: 10, text: '```sh\n# 安装依赖\nnpm i\n```' }],
+  })
+  const text = renderSessionPage({ session: session(), compressed: fenced })
+  assert.match(text, /^# 安装依赖$/m, 'the shell comment must stay exactly as written')
+  assert.ok(!/^### 安装依赖$/m.test(text))
+})
+
 test('a part the model failed on is named as failed, not silently dropped', () => {
   const failed = compression({
     parts: [

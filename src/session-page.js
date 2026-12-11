@@ -23,6 +23,53 @@ import path from 'node:path'
 import { wikiRoot } from './wiki.js'
 import { redact } from './redact.js'
 
+/**
+ * Push every heading in embedded model output two levels down.
+ *
+ * The page owns `#` and `##`; anything inside a section must sit below them. A
+ * summary that writes `## 目标` at page level makes its own structure look like the
+ * page's, and a reader cannot tell which headings describe the conversation and
+ * which describe this document.
+ *
+ * Only line-leading `#` runs are touched, and never inside a fenced block: a
+ * pasted shell comment starting with `#` is content, not a heading. An opening
+ * fence is tracked so the demotion stops until it closes.
+ */
+function demoteHeadings(text) {
+  const source = String(text ?? '')
+  const out = []
+  let inFence = false
+  let fenceMarker = null
+  for (const line of source.split('\n')) {
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fence) {
+      if (!inFence) {
+        inFence = true
+        fenceMarker = fence[1][0]
+      } else if (fence[1][0] === fenceMarker) {
+        inFence = false
+        fenceMarker = null
+      }
+      out.push(line)
+      continue
+    }
+    if (inFence) {
+      out.push(line)
+      continue
+    }
+    const heading = /^(#{1,4})(\s+.*)$/.exec(line)
+    // Past level 6 there is no heading left to write, so a deep one becomes bold
+    // text rather than being silently dropped.
+    if (heading) {
+      const level = heading[1].length + 2
+      out.push(level <= 6 ? `${'#'.repeat(level)}${heading[2]}` : `**${heading[2].trim()}**`)
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\n').trim()
+}
+
 /** Where session pages live, beside the project pages. */
 export function sessionPageDir(config) {
   // Under `sessions/` but not in it: that directory already holds archived
@@ -93,7 +140,11 @@ export function renderSessionPage({ session, compressed, archive, related = [] }
   if (coverage.length) body.push(`**覆盖**：${coverage.join(' · ')}`, '')
 
   if (overview) {
-    body.push('## 总览', '', overview.trim(), '')
+    // Demoted: the compression's overview carries its own markdown headings
+    // (`## 目标`, `## 已定决策`), and printed at the same level they become page
+    // sections rather than content. That is what made the first real page show an
+    // empty `## 总览` followed by a `## 目标` that was actually the overview's body.
+    body.push('## 总览', '', demoteHeadings(overview), '')
   }
 
   for (const part of parts) {
@@ -101,7 +152,7 @@ export function renderSessionPage({ session, compressed, archive, related = [] }
       Number.isInteger(part.startTurn) && Number.isInteger(part.endTurn)
         ? `第 ${part.startTurn + 1}–${part.endTurn + 1} 轮`
         : '轮次未知'
-    body.push(`## ${range}`, '', String(part.text).trim(), '')
+    body.push(`## ${range}`, '', demoteHeadings(part.text), '')
   }
 
   // A failure in one part is reported on the page rather than hidden. A page that
