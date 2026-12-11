@@ -168,3 +168,24 @@ test('cache: false bypasses it, for callers that must not be served a snapshot',
   assert.notEqual(cached, fresh)
   assert.equal(cached.turnCount, fresh.turnCount)
 })
+
+test('sessions with the same timestamp sort the same way every time', () => {
+  // Two sessions written in the same second share an `updatedAt`, and the tie
+  // used to be resolved by whichever file was read first - so the same scan could
+  // list them differently on consecutive calls. The per-file cache made that
+  // visible, but the ordering was never stable to begin with.
+  clearScanCache()
+  const dir = tempDir()
+  const manifest = manifestFor(dir)
+  // Same startAt: identical timestamps.
+  writeJsonl(path.join(dir, 'z.jsonl'), 3, { sessionId: 'zzz', startAt: 5000 })
+  writeJsonl(path.join(dir, 'a.jsonl'), 3, { sessionId: 'aaa', startAt: 5000 })
+
+  const first = readSessions(manifest, { env: { ...process.env } }).map((s) => s.id)
+  const second = readSessions(manifest, { env: { ...process.env } }).map((s) => s.id)
+  clearScanCache()
+  const third = readSessions(manifest, { env: { ...process.env } }).map((s) => s.id)
+
+  assert.deepEqual(second, first, 'a cache hit must not reorder the list')
+  assert.deepEqual(third, first, 'nor must a cold read')
+})

@@ -148,7 +148,18 @@ export function readSessions(manifest, { env = process.env, limit = 200, cache =
     }
     sessions.push(...produced)
   }
-  sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  // Ties are broken by id, not left to input order.
+  //
+  // Two sessions written in the same second have the same `updatedAt`, and the
+  // order they came back in depended on which files happened to be read first -
+  // so the same scan could list them differently on consecutive calls. With the
+  // per-file cache that became visible: a cached entry and a freshly read one
+  // could land on opposite sides of the tie.
+  sessions.sort((a, b) => {
+    const byTime = (b.updatedAt || 0) - (a.updatedAt || 0)
+    if (byTime !== 0) return byTime
+    return String(a.id ?? '').localeCompare(String(b.id ?? ''))
+  })
   return sessions.slice(0, limit)
 }
 
