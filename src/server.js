@@ -17,7 +17,10 @@ import { compressSession, readCompressed, writeCompressed } from './compress.js'
 import { buildProjectBrief, overviewSource } from './aggregate.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
 import { projectFacts } from './wiki.js'
-import { transcriptPath } from './archive.js'
+import { transcriptPath, readArchive } from './archive.js'
+import { sessionView, sessionViews, summariseViews, archivedOnly } from './session-view.js'
+import { buildSelection } from './selection.js'
+import { publish, unpublish, publishedSessions, publishRoot } from './publish.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(HERE, '..')
@@ -59,9 +62,25 @@ export function createServer(store) {
           if (!key) return send(res, 400, { error: 'missing key' })
           const detail = store.detail(key)
           if (!detail) return send(res, 404, { error: 'unknown session' })
+          // The archive is our own copy; the harness database is a read-only
+          // mirror of somebody else's. Once a session has been archived, the
+          // archived transcript is the one to show: it is complete, redacted,
+          // and it is what survives the harness cleaning up or compacting the
+          // session. Reading the live database first would mean the panel shows
+          // a different (shorter, changing) conversation than the one B reads.
+          // Falling back to the live read is still correct for sessions that
+          // were never handed off - there is no archive to prefer.
+          const archived = readArchiveTurns(store.config, detail)
+          const turns = archived ? archived.turns : detail.turns
           return send(res, 200, {
             ...detail,
-            transcript: detail.turns.map((turn) => ({
+            // Which copy this is. Not cosmetic: a reader deciding whether to
+            // trust the transcript needs to know whether it is the durable one.
+            transcriptSource: archived ? 'archive' : 'live',
+            archivedTurns: archived ? archived.total : null,
+            archivedAt: archived ? archived.archivedAt : null,
+            turns,
+            transcript: turns.map((turn) => ({
               role: turn.role,
               at: turn.at,
               text: renderTurn(turn),
@@ -81,6 +100,64 @@ export function createServer(store) {
           return send(res, 200, { ok: true, lastScanAt: store.lastScanAt })
         case '/api/transfer-candidates':
           return send(res, 200, transferCandidates(store))
+        case '/api/session-view': {
+          // Where each session stands across archive / compression / wiki / transfer.
+          // Read-only by construction: it composes files that already exist and
+          // never compresses or writes, so opening the panel cannot change state.
+          const key = url.searchParams.get('key')
+          if (key) {
+            const entry = store.byKey.get(key)
+            if (!entry) return send(res, 404, { error: 'unknown session' })
+            return send(res, 200, { view: sessionView(publicSession(entry.session), store.config) })
+          }
+          // `sessionViews` reads the transfer ledger once for the whole list;
+          // calling `sessionView` per session would re-read it hundreds of times.
+          const views = sessionViews(store.list(), store.config)
+          return send(res, 200, { totals: summariseViews(views), views })
+        }
+        case '/api/library': {
+          // Every session this install knows about, live and archived.
+          //
+          // `/api/session-view` lists only what the harness still reports. That is
+          // the wrong list for "show me my sessions": a session the harness has
+          // deleted or compacted is exactly the one the archive exists to keep,
+          // and it would be invisible here while still being readable.
+          const live = store.list()
+          const liveKeys = new Set(live.map((s) => `${s.harness}:${s.id}`))
+          const orphans = archivedOnly(store.config, liveKeys)
+          const views = sessionViews([...live, ...orphans], store.config)
+
+          // Publication state, read once for the whole list.
+          //
+          // Asking `readMeta` per session would open a file per row - a few hundred
+          // stat/open calls to answer a question one directory listing answers.
+          const published = new Map(publishedSessions(store.config).map((p) => [`${p.harness}:${p.id}`, p.meta]))
+
+          // An archived session that the harness no longer reports is marked, not
+          // silently merged: whether the source is gone changes whether this copy
+          // is the only copy.
+          for (const view of views) {
+            view.live = liveKeys.has(view.key)
+            const meta = published.get(view.key) ?? null
+            view.published = meta
+              ? {
+                  turns: meta.turns ?? null,
+                  publishedAt: meta.publishedAt ?? null,
+                  syncedAt: meta.syncedAt ?? null,
+                  sourceGone: Boolean(meta.sourceGone),
+                  truncated: Boolean(meta.truncated),
+                  note: meta.note ?? null,
+                }
+              : null
+          }
+
+          views.sort((a, b) => {
+            const byLive = Number(b.live) - Number(a.live)
+            if (byLive !== 0) return byLive
+            return String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? ''))
+          })
+          return send(res, 200, { totals: summariseViews(views), views })
+        }
         case '/api/mindmap': {
           // A map is a second view of the same session the packet describes, so
           // it is built from the packet's own structured data rather than by
@@ -140,6 +217,16 @@ export function createServer(store) {
             .then((body) => handoffBatch(store, body))
             .then((result) => send(res, 200, result))
             .catch((err) => send(res, 500, { ok: false, error: err.message }))
+        case '/api/publish':
+          return readJsonBody(req)
+            .then((body) => togglePublished(store, body))
+            .then((result) => send(res, result.ok ? 200 : 400, result))
+            .catch((err) => send(res, 500, { ok: false, error: err.message }))
+        case '/api/send-selection':
+          return readJsonBody(req)
+            .then((body) => sendSelection(store, body))
+            .then((result) => send(res, result.ok ? 200 : 500, result))
+            .catch((err) => send(res, 500, { ok: false, error: err.message }))
         default:
           // Vendor modules first: they are ESM files a browser imports by name,
           // not part of the UI bundle.
@@ -157,7 +244,13 @@ export function createServer(store) {
 /** The only endpoints allowed to change anything, and only outside harnesses. */
 function isWriteRoute(req) {
   const route = req.url.split('?')[0]
-  return req.method === 'POST' && (route === '/api/handoff' || route === '/api/handoff-batch')
+  return (
+    req.method === 'POST' &&
+    (route === '/api/handoff' ||
+      route === '/api/handoff-batch' ||
+      route === '/api/send-selection' ||
+      route === '/api/publish')
+  )
 }
 
 /**
@@ -174,6 +267,32 @@ function isWriteRoute(req) {
  * and should get the ones that worked. Each outcome is reported separately so a
  * partial success is visible as a partial success.
  */
+/**
+ * The archived transcript for a session, in the store's turn shape.
+ *
+ * The archive stores one JSON line per turn with `role`/`at`/`parts`, which is
+ * the same shape the store produces, so archived turns can be handed to the
+ * existing renderers without translation. Attachment parts keep their metadata
+ * and never carry payload bytes.
+ *
+ * Returns null when the session was never archived - not an empty result, since
+ * "no archive" and "archived but empty" are different facts.
+ */
+function readArchiveTurns(config, session) {
+  let result
+  try {
+    result = readArchive(config, { harness: session.harness, id: session.id })
+  } catch {
+    return null
+  }
+  if (!result) return null
+  return {
+    turns: result.turns,
+    total: result.total,
+    archivedAt: result.header?.archivedAt ?? null,
+  }
+}
+
 /**
  * The compressed layers for a session, from cache when the archive is unchanged.
  *
@@ -268,6 +387,137 @@ export async function handoffBatch(store, body) {
   const skipped = results.filter((r) => r.skipped).length
   const failed = results.filter((r) => !r.ok && !r.skipped).length
   return { ok: failed === 0, sent, skipped, failed, results }
+}
+
+/**
+ * Deliver a hand-picked selection as context.
+ *
+ * Goes through the same `inject` path as a handoff, so "how does it reach the
+ * target" has one answer rather than two. What differs is the payload and the
+ * follow-up: a packet is a session's full story, while a selection is a few
+ * excerpts, so the receiving agent is told explicitly that it is looking at a
+ * fragment and where the rest is.
+ */
+/**
+ * Publish or withdraw one session from the panel.
+ *
+ * Same two operations the CLI and MCP expose, so "publish" has one meaning rather
+ * than three that drift. The panel is where a human decides, which is why it needs
+ * the audience spelled out in the reply: publishing is broadcast to every agent on
+ * this machine, and that is not obvious from a button.
+ */
+export async function togglePublished(store, body) {
+  const key = typeof body?.key === 'string' ? body.key : ''
+  const action = body?.action === 'unpublish' ? 'unpublish' : 'publish'
+  const at = key.indexOf(':')
+  if (at === -1) return { ok: false, error: 'key must be harness:id' }
+
+  const harness = key.slice(0, at)
+  const id = key.slice(at + 1)
+  const session = { harness, id }
+  const entry = store.byKey.get(key)
+
+  if (action === 'unpublish') {
+    const result = unpublish(store.config, session)
+    return result.ok
+      ? { ok: true, action, key, root: publishRoot(store.config) }
+      : { ok: false, error: result.error }
+  }
+
+  // Publishing a session the store has forgotten is refused rather than done from
+  // an archived stub: the mirror needs a real transcript, and a publication with no
+  // turns is one that looks successful and says nothing.
+  if (!entry) return { ok: false, error: 'unknown session - only a session this install can still read can be published' }
+
+  const turns = store.turnsFor(key, { maxTurns: Infinity }) || []
+  if (turns.length === 0) return { ok: false, error: 'this session has no readable turns' }
+
+  const result = publish({
+    session: entry.session,
+    turns,
+    config: store.config,
+    note: typeof body?.note === 'string' && body.note.trim() ? body.note.trim() : null,
+  })
+  return {
+    ok: true,
+    action,
+    key,
+    turns: result.meta.turns,
+    // Said every time, not only in documentation: a reader of this response is the
+    // person who just made the session readable by every agent on the machine.
+    audience: result.meta.audience,
+    root: publishRoot(store.config),
+  }
+}
+
+export async function sendSelection(store, body) {
+  const picks = Array.isArray(body?.picks) ? body.picks : []
+  const note = typeof body?.note === 'string' ? body.note : ''
+  const target = typeof body?.target === 'string' && body.target ? body.target : 'opencode'
+
+  if (picks.length === 0) return { ok: false, error: 'nothing selected' }
+
+  const { markdown, count } = buildSelection({ picks, note })
+  // Every pick has to name the session it came from, or the excerpt cannot be
+  // checked. `buildSelection` drops the ones that do not; if all of them were
+  // dropped, there is nothing to send and sending nothing is the honest outcome.
+  if (count === 0) return { ok: false, error: 'no usable picks (each needs harness and session)' }
+
+  // The anchor session is the first pick's. The injectors use it for the working
+  // directory and the packet placement; a selection can span several sessions,
+  // so the first is the one they are told about.
+  const first = picks[0]
+  const entry = store.byKey.get(`${first.harness}:${first.session}`)
+  const session = entry ? publicSession(entry.session) : { harness: first.harness, id: first.session, title: first.title ?? null, cwd: null }
+
+  const result = await inject({ target, session, markdown, config: store.config })
+  return {
+    ok: result.ok,
+    tier: result.tier ?? null,
+    manual: Boolean(result.manual),
+    file: result.file ?? null,
+    chars: markdown.length,
+    picks: picks.length,
+    detail: result.detail ?? null,
+    nextStep: result.nextStep ?? null,
+    error: result.ok ? null : result.error ?? 'failed',
+    // A selection is an event worth recording for the same reason a transfer is:
+    // otherwise a later reader cannot tell whether these excerpts were ever sent.
+    recorded: recordSelection(store.config, { picks, target, result }),
+  }
+}
+
+/**
+ * Append a receipt for a sent selection to the transfer ledger.
+ *
+ * Written into the same ledger as transfers, and marked `selection: true`, so one
+ * question ("what has been sent to which target") keeps one answer. A separate
+ * file would eventually disagree with this one about the same session.
+ */
+function recordSelection(config, { picks, target, result }) {
+  if (!result.ok) return false
+  try {
+    const sources = [...new Set(picks.map((p) => `${p.harness}:${p.session}`))]
+    for (const sourceKey of sources) {
+      const [harness, ...rest] = sourceKey.split(':')
+      recordTransfer(
+        {
+          sourceKey,
+          sessionId: rest.join(':'),
+          harness,
+          target,
+          tier: `selection:${result.tier ?? 'unknown'}`,
+          packetFile: result.file ?? null,
+        },
+        config,
+      )
+    }
+    return true
+  } catch {
+    // Recording is a convenience; failing to record must not undo a delivery the
+    // user asked for and that already happened.
+    return false
+  }
 }
 
 /**

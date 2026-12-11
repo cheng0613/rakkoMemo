@@ -13,6 +13,7 @@
       <div class="spacer"></div>
       <span id="scan" class="muted"></span>
       <button id="mode" title="切换到批量转接">批量转接</button>
+      <button id="lib-open" title="查看所有会话（含已归档）">会话库</button>
       <button id="refresh" title="重新扫描">刷新</button>
     </header>
 
@@ -28,6 +29,29 @@
         <p class="muted pad">选择一个会话查看转录。</p>
       </article>
     </main>
+
+    <!-- The session library. Unlike the live list on the left, this shows every
+         session rakko-memo knows about, including ones the harness has deleted or
+         compacted and only the archive still holds. Those are the most valuable
+         records here, so hiding them would hide the point. -->
+    <section id="library" hidden>
+      <div class="lib-bar">
+        <input id="lib-search" type="search" placeholder="搜索标题或路径" />
+        <select id="lib-filter">
+          <option value="all">全部会话</option>
+          <option value="archived">已归档</option>
+          <option value="orphan">源已不存在</option>
+          <option value="compressed">已压缩</option>
+          <option value="wiki">有 wiki 页</option>
+          <option value="transferred">已转接</option>
+          <option value="published">已发布</option>
+        </select>
+        <div class="spacer"></div>
+        <span id="lib-summary" class="muted"></span>
+      </div>
+      <div id="lib-totals" class="lib-totals"></div>
+      <div id="lib-rows" class="lib-rows"></div>
+    </section>
 
     <!-- Batch transfer. Hidden until the mode button is pressed, because it
          answers a different question than the live dashboard does. -->
@@ -51,6 +75,28 @@
         <button id="batch-go" disabled>开始转接</button>
       </div>
     </section>
+
+    <!-- The selection tray. Fixed rather than a panel because the picking happens
+         in the transcript and the map, and a tray that scrolled away with the
+         content would lose what was already picked. -->
+    <aside id="tray" hidden>
+      <div class="tray-head">
+        <strong>已选上下文</strong>
+        <span id="tray-count" class="muted">0 项</span>
+        <div class="spacer"></div>
+        <button id="tray-toggle" title="收起/展开">−</button>
+      </div>
+      <ul id="tray-items"></ul>
+      <div class="tray-foot">
+        <textarea id="tray-note" rows="2" placeholder="给 Agent 的说明（可选）：接着这些内容做什么"></textarea>
+        <div class="tray-actions">
+          <select id="tray-target"></select>
+          <button id="tray-clear">清空</button>
+          <button id="tray-send">送入 Agent</button>
+        </div>
+        <div id="tray-result" class="muted" hidden></div>
+      </div>
+    </aside>
 
     <!-- Bare specifiers: markmap-view imports `d3` and `markmap-common` by name,
          which a browser cannot resolve without a map. The server exposes the

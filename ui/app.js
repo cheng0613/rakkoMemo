@@ -20,6 +20,14 @@ const state = {
   hiddenHarnesses: new Set(),
   onlySuggested: false,
   detailView: 'transcript',
+  // Layer rows already fetched, keyed by session key. The detail view is
+  // re-rendered on every view toggle, and a layer snapshot does not change
+  // between those - refetching it would be a request per click.
+  stageRows: new Map(),
+  // What the user picked to send. Lives in state because it is added from the
+  // transcript and from the map, which are different renderers.
+  tray: [],
+  trayOpen: false,
 }
 
 const $ = (id) => document.getElementById(id)
@@ -33,15 +41,36 @@ async function getJson(url) {
 async function poll() {
   try {
     const [health, data] = await Promise.all([getJson('/api/health'), getJson('/api/sessions')])
+    // Compared before assignment: `sessionsChanged` needs the previous list, and
+    // reading it after `state.sessions` is overwritten would compare the new list
+    // with itself and always answer "unchanged".
+    const changed = sessionsChanged(data.sessions)
+
+    // The layer row is a snapshot, and a poll can change what is true about it:
+    // an archive is written, a transfer recorded. Expiring the whole cache on
+    // each poll would make the row refetch every 4 seconds for no reason, so
+    // only sessions whose record actually changed are dropped.
+    const previous = new Map((state.sessions || []).map((s) => [`${s.harness}:${s.id}`, s.updatedAt]))
     state.harnesses = health.harnesses
     state.sessions = data.sessions
     state.caps = health.targets || {}
+    // Indexed once rather than scanning the whole session list per cached key:
+    // a few hundred sessions times a few cached rows is already noticeable, and
+    // this runs on every poll.
+    const nowUpdated = new Map(state.sessions.map((s) => [`${s.harness}:${s.id}`, s.updatedAt]))
+    for (const key of [...state.stageRows.keys()]) {
+      if (!nowUpdated.has(key) || nowUpdated.get(key) !== previous.get(key)) state.stageRows.delete(key)
+    }
     // Any readable harness is a valid target; tier C covers the ones with no
     // programmatic entry point.
     state.targets = health.harnesses.filter((h) => h.ok).map((h) => h.id)
     $('scan').textContent = `扫描于 ${new Date(data.lastScanAt).toLocaleTimeString()}`
     renderHarnesses()
-    renderSessions()
+    // Rebuilding the list means re-creating ~5700 DOM nodes and letting the
+    // browser lay them out again. On a quiet machine the sessions do not change
+    // between polls, so most of that work produced an identical result - it was
+    // the difference between a responsive panel and a visibly stuttering one.
+    if (changed) renderSessions()
     // Client discovery is slower than the session poll, so it is fetched
     // separately and its failure must not break the dashboard.
     loadClients()
@@ -130,6 +159,34 @@ function renderHarnesses() {
   }
 }
 
+/**
+ * Did anything the list actually shows change since the last render?
+ *
+ * Compares a cheap fingerprint per session rather than the objects themselves:
+ * the poll builds fresh objects every time, so identity comparison would always
+ * report a change and defeat the purpose.
+ *
+ * Only the fields `renderSessions` reads are fingerprinted. Including anything
+ * else (cost, tokens, a timestamp that ticks) would make this return true on
+ * every poll and the skip would never happen.
+ */
+function sessionsChanged(next) {
+  const previous = state.sessions || []
+  if (previous.length !== next.length) return true
+  for (let i = 0; i < next.length; i += 1) {
+    const a = previous[i]
+    const b = next[i]
+    if (!a) return true
+    if (a.key !== b.key) return true
+    if (a.title !== b.title) return true
+    if (a.status?.state !== b.status?.state) return true
+    if (a.status?.ratio !== b.status?.ratio) return true
+    if (a.status?.handoffSuggested !== b.status?.handoffSuggested) return true
+    if (a.updatedAt !== b.updatedAt) return true
+  }
+  return false
+}
+
 function renderSessions() {
   const el = $('sessions')
   const visible = state.sessions.filter(
@@ -214,6 +271,10 @@ function renderDetail(detail) {
   addKv(kv, 'tokens', fmtTokens(detail))
   addKv(kv, 'turns', String(detail.turns.length))
   addKv(kv, 'updated', detail.updatedAt ? new Date(detail.updatedAt).toLocaleString() : null)
+  // Where this session sits across archive / compression / wiki / transfer.
+  // Fetched lazily and never awaited by the render: a detail view must not wait
+  // on a filesystem sweep, and the row appears when it arrives.
+  addStageRow(kv, detail.key || state.selected)
   head.append(kv)
 
   if (detail.status.reasons.length > 0) {
@@ -253,7 +314,9 @@ function renderDetail(detail) {
   el.classList.remove('map-mode')
 
   const nodes = [head]
-  for (const turn of detail.turns) nodes.push(renderTurn(turn))
+  // The index is the turn's position, which is what `relay_archive(around=...)`
+  // takes. Passing it through is what lets a picked fragment name its turn.
+  detail.turns.forEach((turn, index) => nodes.push(renderTurn(turn, index)))
   if (detail.turns.length === 0) nodes.push(pad('（这个会话没有可解析的转录）'))
   el.replaceChildren(...nodes)
   el.scrollTop = 0
@@ -313,7 +376,11 @@ async function renderMap(key, holder) {
 
   // id → turn range, so a click can open the original without walking the tree.
   const ranges = new Map()
+  // id → node, so a click can find the subtree without walking the tree per click
+  // and without relying on markmap's internal path strings.
+  const nodesById = new Map()
   const indexRanges = (n) => {
+    if (n.id) nodesById.set(String(n.id), n)
     if (Array.isArray(n.range)) ranges.set(n.id, n.range)
     for (const c of n.children ?? []) indexRanges(c)
   }
@@ -373,6 +440,42 @@ async function renderMap(key, holder) {
   const transformer = new Transformer()
   const { root } = transformer.transform(markdown)
   await mm.setData(root)
+
+  // Picking a branch: a modifier-click (or the toolbar toggle) on a node adds
+  // that node and everything under it to the tray.
+  //
+  // A plain click is markmap's own "fold this node", which is a reading gesture
+  // and must keep working - that is why picking needs a modifier rather than
+  // taking over the click.
+  //
+  // `pickMode` is declared before the handler that reads it, and the button's own
+  // handler is attached after `bar.replaceChildren` below, because the button
+  // does not exist yet at this point.
+  let pickMode = false
+  // Registered in the capture phase, so it runs before markmap's own click
+  // handling and before the "open the original turns" listener further down.
+  // Without that, picking a branch would also fold the node and open the drawer.
+  svg.addEventListener(
+    'click',
+    (event) => {
+      if (!pickMode && !event.altKey) return
+      const holder = event.target.closest?.('.markmap-node')
+      if (!holder) return
+      const idEl = holder.querySelector('.nid')
+      const id = idEl?.textContent?.trim()
+      const node = id ? nodesById.get(id) : null
+      if (!node) return
+      event.preventDefault()
+      event.stopPropagation()
+      const branch = branchToText(node)
+      // The turn range comes from the node itself when it has one; a sub-branch
+      // often does not, in which case the excerpt is attributed to the session
+      // but not to specific turns - which the tray shows as absent, not guessed.
+      const range = Array.isArray(node.range) ? rangeToTurns(node.range) : []
+      trayAdd({ kind: 'branch', text: branch, turns: range, label: node.label })
+    },
+    true,
+  )
 
   // Fit once the layout has actually settled.
   //
@@ -544,14 +647,34 @@ async function renderMap(key, holder) {
     button('居中', '回到根节点并适应画布', centerOnRoot),
     button('＋', '放大', zoom(1.25)),
     button('－', '缩小', zoom(0.8)),
+    // Picking a branch needs an explicit mode. A plain click is already markmap's
+    // "fold this node" and the existing "show the original turns" gesture; taking
+    // it over for picking would break both.
+    (() => {
+      const b = button('选分支', '打开后点任意节点，把它和它下面的一切加入上下文', () => {})
+      b.className = 'map-pick'
+      return b
+    })(),
     searchInput,
     searchCount,
   )
 
+  // Wired after the toolbar exists: the button is created by the call above.
+  const mapPickButton = bar.querySelector('.map-pick')
+  if (mapPickButton) {
+    mapPickButton.onclick = () => {
+      pickMode = !pickMode
+      mapPickButton.classList.toggle('on', pickMode)
+      mapBox.classList.toggle('pick-mode', pickMode)
+    }
+  }
+
   svg.addEventListener('click', (event) => {
     const target = event.target.closest('.markmap-node')
     if (!target) return
-    const label = target.textContent || ''
+    // The hidden id span is part of `textContent`, so it is stripped before the
+    // label is matched or shown. Left in, the drawer's title read `... n12`.
+    const label = (target.textContent || '').replace(/n\d+$/, '').trim()
     const hit = [...ranges.entries()].find(([, range]) => label.includes(`原文 ${range[0]}–${range[1]}`))
     if (hit) openOriginal(label.replace(/原文.*$/, '').trim(), hit[1])
   })
@@ -598,21 +721,29 @@ function treeToMarkdown(root, ranges) {
     const text = bits.join(' · ')
     return text ? ` (${text.length > 60 ? `${text.slice(0, 60)}…` : text})` : ''
   }
+  // Every node carries its id in a hidden span.
+  //
+  // The obvious way to find out which node was clicked is markmap's own
+  // `data-path`, but that is an internal string derived from `state`, and any
+  // guess at its format breaks silently: the wrong branch would be picked and
+  // look correct. An id written into the node itself is unambiguous, and the
+  // span is hidden so the map reads the same as before.
+  const idMark = (n) => `<span class="nid">${n.id}</span>`
 
   // The root is the widest node and sets the whole layout's left margin. A
   // session title is usually the user's first message, which is a sentence and
   // not a name - capped hard here, and the full text stays in the transcript.
-  lines.push(`# ${clean(root.label, 24)}${detailOf(root)}`)
+  lines.push(`# ${clean(root.label, 24)}${detailOf(root)}${idMark(root)}`)
   lines.push('')
 
   const emit = (n, depth) => {
     const indent = '  '.repeat(Math.max(0, depth - 1))
     // Depth 1 becomes a heading; everything below is a bullet.
     if (depth === 1) {
-      lines.push(`## ${clean(n.label)}${detailOf(n)}`)
+      lines.push(`## ${clean(n.label)}${detailOf(n)}${idMark(n)}`)
       lines.push('')
     } else {
-      lines.push(`${indent}- ${clean(n.label)}${detailOf(n)}`)
+      lines.push(`${indent}- ${clean(n.label)}${detailOf(n)}${idMark(n)}`)
     }
     for (const child of n.children ?? []) emit(child, depth + 1)
     if (depth === 1 && (n.children ?? []).length > 0) lines.push('')
@@ -747,8 +878,9 @@ function describeHandoff(result) {
   return lines.join('\n')
 }
 
-function renderTurn(turn) {
+function renderTurn(turn, index = null) {
   const wrap = div('turn')
+  if (index !== null) wrap.dataset.turn = String(index)
   const head = div('turn-head')
   const role = span(`role ${turn.role}`)
   role.textContent = turn.role
@@ -780,6 +912,177 @@ function partText(part) {
   return part.text ?? ''
 }
 
+/* ------------------------------------------------------------- the tray */
+//
+// "Pick a part of a session and hand it to an agent" needs one place to keep
+// what was picked. Fragments come from two surfaces - a text selection in the
+// transcript and a branch of the map - and they are added from different
+// renderers, so the tray outlives the view that added to it. That is why it is
+// in `state` rather than in the transcript node.
+//
+// Each item keeps its session and turns. An excerpt whose origin is lost cannot
+// be checked later, and an unchecked excerpt presented as fact is the failure
+// this whole project is arranged to avoid.
+
+function trayAdd(item) {
+  if (!item) return
+  const sessionKey = state.selected
+  if (!sessionKey) return
+  const [harness, ...rest] = sessionKey.split(':')
+  const entry = state.sessions.find((s) => `${s.harness}:${s.id}` === sessionKey)
+  state.tray.push({
+    kind: item.kind,
+    harness,
+    session: rest.join(':'),
+    title: entry?.title ?? null,
+    text: item.text,
+    turns: item.turns ?? [],
+    label: item.label ?? null,
+  })
+  renderTray()
+}
+
+function renderTray() {
+  const tray = $('tray')
+  const items = $('tray-items')
+  const count = $('tray-count')
+  if (!tray) return
+
+  // Hidden when empty rather than shown with "0 items": an always-present panel
+  // that is usually empty takes screen from the transcript.
+  tray.hidden = state.tray.length === 0 && !state.trayOpen
+  count.textContent = `${state.tray.length} 项`
+
+  items.replaceChildren()
+  state.tray.forEach((item, index) => {
+    const li = document.createElement('li')
+    const head = div('tray-item-head')
+    head.append(span(`tray-kind ${item.kind === 'branch' ? 'branch' : 'text'}`))
+    head.lastChild.textContent = item.kind === 'branch' ? '分支' : '片段'
+    head.append(text(` ${item.harness}:${item.session}`))
+    if (item.turns.length) head.append(text(` · 第 ${item.turns.map((t) => t + 1).join('、')} 轮`))
+    const remove = document.createElement('button')
+    remove.textContent = '×'
+    remove.className = 'tray-remove'
+    remove.title = '移除'
+    remove.onclick = () => {
+      state.tray.splice(index, 1)
+      renderTray()
+    }
+    head.append(remove)
+
+    // The excerpt is shown truncated: the tray is a list of what was picked, not
+    // a second reading surface. The full text is what gets sent.
+    const preview = div('tray-preview')
+    const flat = item.text.replace(/\s+/g, ' ').trim()
+    preview.textContent = flat.length > 90 ? `${flat.slice(0, 90)}…` : flat
+
+    li.append(head, preview)
+    items.append(li)
+  })
+  if (state.tray.length === 0) {
+    const empty = document.createElement('li')
+    empty.className = 'muted'
+    empty.textContent = '在转录里选中文本，或在导图上选分支。'
+    items.append(empty)
+  }
+
+  // The target list is the same set the handoff bar uses, so there is one answer
+  // to "where can this go".
+  const targetSel = $('tray-target')
+  if (targetSel && targetSel.options.length === 0) {
+    for (const id of state.targets) {
+      const option = document.createElement('option')
+      option.value = id
+      option.textContent = id
+      targetSel.append(option)
+    }
+  }
+}
+
+/** The text selection inside the transcript, as a pick, or null. */
+function pickFromSelection(selection) {
+  if (!selection || selection.isCollapsed) return null
+  const text = selection.toString().trim()
+  if (!text) return null
+
+  // Which turn it came from. Without this the fragment has no origin, so it is
+  // not picked at all rather than added unattributed.
+  const anchor = selection.anchorNode
+  const node = anchor?.nodeType === 1 ? anchor : anchor?.parentElement
+  const turnEl = node?.closest?.('.turn')
+  if (!turnEl) return null
+  const index = Number(turnEl.dataset.turn)
+  if (!Number.isInteger(index)) return null
+
+  return { kind: 'text', text, turns: [index] }
+}
+
+/** Show or hide the "add to context" button for the current selection. */
+function updateSelectionButton() {
+  const button = $('pick-selection')
+  if (!button) return
+  const pick = pickFromSelection(window.getSelection())
+  if (!pick) {
+    button.hidden = true
+    return
+  }
+  const el = $('detail')
+  const rect = window.getSelection().getRangeAt(0).getBoundingClientRect()
+  if (!el || rect.width === 0) {
+    button.hidden = true
+    return
+  }
+  button.hidden = false
+  // Positioned next to the selection, clamped to the viewport so a selection at
+  // the bottom edge does not put the button off screen.
+  button.style.top = `${Math.min(rect.bottom + 8, window.innerHeight - 48)}px`
+  button.style.left = `${Math.min(rect.left, window.innerWidth - 160)}px`
+}
+
+/**
+ * A map branch as a pick: the node and everything under it, as Markdown.
+ *
+ * The map is a summary structure, so a branch is "all of this line of reasoning"
+ * rather than a quotation - which is why the text is rebuilt from the tree
+ * instead of from the rendered labels.
+ */
+/**
+ * A branch of our own map tree as Markdown.
+ *
+ * Uses the tree `buildMindmap` produced, not markmap's transformed copy: the
+ * transformed one has its own `payload` shape, while ours still carries the
+ * `range` that lets an excerpt name its turns.
+ */
+function branchToText(node) {
+  const lines = []
+  const walk = (n, depth) => {
+    const label = String(n.label ?? '').replace(/\s+/g, ' ').trim()
+    // Detail is dropped: it holds `原文 a–b` and a model's aside, which matter on
+    // the map but not inside an excerpt the receiving agent will read as content.
+    lines.push(`${'  '.repeat(depth)}- ${label}`)
+    for (const child of n.children ?? []) walk(child, depth + 1)
+  }
+  walk(node, 0)
+  return lines.join('\n')
+}
+
+/**
+ * A map node's `range` as turn indices.
+ *
+ * The map stores an inclusive `[start, end]` range, and a big branch can span
+ * hundreds of turns. Listing all of them would make the provenance line longer
+ * than the excerpt, so only the endpoints are named and the reader is told it is
+ * a range.
+ */
+function rangeToTurns(range) {
+  if (!Array.isArray(range) || range.length < 2) return []
+  const [start, end] = range
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return []
+  if (end <= start) return [start]
+  return [start, end]
+}
+
 function addKv(parent, key, value) {
   if (value === null || value === undefined || value === '') return
   const label = text(`${key} `)
@@ -787,6 +1090,37 @@ function addKv(parent, key, value) {
   const code = document.createElement('code')
   code.textContent = value
   parent.append(label, code)
+}
+
+/**
+ * Append a "layer" row to the detail header once the view arrives.
+ *
+ * Layers are named even when absent. "No archive" is information: it says this
+ * session cannot be searched and cannot be handed off with full history.
+ */
+async function addStageRow(parent, key) {
+  if (!key) return
+  let view
+  try {
+    view = state.stageRows.get(key)
+    if (!view) {
+      view = (await getJson(`/api/session-view?key=${encodeURIComponent(key)}`)).view
+      state.stageRows.set(key, view)
+    }
+  } catch {
+    return
+  }
+  // The detail may have been re-rendered for another session while this call was
+  // in flight; writing into the old node would put one session's layers under
+  // another session's title.
+  if (!parent.isConnected) return
+  const parts = [`stage:${view.stage}`]
+  parts.push(view.archive.present ? `archive ${view.archive.turns ?? '?'}轮` : 'archive —')
+  if (view.compressed.present) parts.push(view.compressed.stale ? 'compressed 已失效' : 'compressed ✓')
+  else parts.push('compressed —')
+  parts.push(view.wiki.present ? `wiki ${view.wiki.mentionsSession ? '✓' : '未记录本会话'}` : 'wiki —')
+  parts.push(view.transfer.sent ? `转接 ${view.transfer.latest.target ?? '?'}` : '未转接')
+  addKv(parent, 'layer', parts.join(' · '))
 }
 
 function fmtTokens(session) {
@@ -850,7 +1184,25 @@ $('refresh').onclick = async () => {
 
 buildFilters()
 poll()
-setInterval(poll, POLL_MS)
+// Poll on a timer that cannot overlap itself.
+//
+// `setInterval` would fire again after 4 s whether or not the previous poll had
+// come back. When a poll took longer than the interval - which it did, at ~6 s
+// with a few hundred sessions - requests queued up without bound and the panel
+// stopped responding entirely. A self-rescheduling timeout means a slow poll
+// delays the next one instead of stacking behind it.
+let pollTimer = null
+const scheduleNextPoll = () => {
+  clearTimeout(pollTimer)
+  pollTimer = setTimeout(async () => {
+    try {
+      await poll()
+    } finally {
+      scheduleNextPoll()
+    }
+  }, POLL_MS)
+}
+scheduleNextPoll()
 
 /* ------------------------------------------------------- batch transfer */
 
@@ -878,6 +1230,17 @@ const batch = {
   hideNoise: true,
   hideSent: true,
   onlyExists: false,
+}
+
+// The library's view state. Declared next to `batch` rather than beside its
+// renderer, because `setBatchOpen` reads it to decide which full-screen view is
+// on - and a `const` declared after a function that runs before it would throw.
+const library = {
+  open: false,
+  views: [],
+  totals: null,
+  search: '',
+  filter: 'all',
 }
 
 async function loadCandidates() {
@@ -1079,20 +1442,378 @@ function renderBatchResult(result, target) {
 function setBatchOpen(open) {
   batch.open = open
   $('batch').hidden = !open
-  document.querySelector('main').hidden = open
+  document.querySelector('main').hidden = open || library.open
   $('mode').textContent = open ? '返回面板' : '批量转接'
+  // Opening batch closes the library: both take the whole screen, and leaving one
+  // open behind the other makes "返回面板" land somewhere the user did not ask for.
+  if (open && library.open) setLibraryOpen(false)
   if (open) loadCandidates().catch((err) => {
     $('batch-groups').replaceChildren(pad(`无法加载: ${err.message}`))
   })
 }
 
 $('mode').onclick = () => setBatchOpen(!batch.open)
+
+/* ------------------------------------------------------------- the library */
+//
+// The live list on the left answers "what is running right now". This answers a
+// different question: "what do I have". A session the harness has deleted or
+// compacted is invisible to the live list while still being fully readable from
+// the archive - and that copy is the reason the archive exists.
+//
+// So this view is driven by `/api/library`, which merges live sessions with
+// archived ones, and marks the ones only the archive still holds.
+
+async function loadLibrary() {
+  const rows = $('lib-rows')
+  rows.replaceChildren(pad('加载中…'))
+  try {
+    const data = await getJson('/api/library')
+    library.views = data.views || []
+    library.totals = data.totals || null
+    renderLibrary()
+  } catch (err) {
+    rows.replaceChildren(pad(`无法加载: ${err.message}`))
+  }
+}
+
+/** Which views pass the current filter. Written as a table so the filter menu and
+ * the code cannot drift apart. */
+function libraryPredicate(filter) {
+  switch (filter) {
+    case 'archived': return (v) => v.archive.present
+    case 'orphan': return (v) => v.archive.present && !v.live
+    case 'compressed': return (v) => v.compressed.present && !v.compressed.stale
+    case 'wiki': return (v) => v.wiki.present
+    case 'transferred': return (v) => v.transfer.sent
+    case 'published': return (v) => Boolean(v.published)
+    default: return () => true
+  }
+}
+
+function renderLibrary() {
+  const totalsEl = $('lib-totals')
+  const rows = $('lib-rows')
+  const t = library.totals
+
+  totalsEl.replaceChildren()
+  if (t) {
+    // Counted separately rather than shown as one number: "2 archived" and
+    // "0 archived" call for different actions, and the disk figure is what tells
+    // you whether the soft limit will matter.
+    const chips = [
+      [`全部 ${t.total}`, null],
+      [`已归档 ${t.archived}`, 'archived'],
+      [`已压缩 ${t.compressed}`, 'compressed'],
+      [`有 wiki ${t.wiki}`, 'wiki'],
+      [`已转接 ${t.transferred}`, 'transferred'],
+      [`已发布 ${library.views.filter((v) => v.published).length}`, 'published'],
+      [formatBytes(t.bytes), null],
+    ]
+    for (const [label, filter] of chips) {
+      const chip = document.createElement('button')
+      chip.className = 'lib-chip'
+      chip.textContent = label
+      if (filter && library.filter === filter) chip.classList.add('on')
+      if (filter) {
+        chip.onclick = () => {
+          library.filter = library.filter === filter ? 'all' : filter
+          $('lib-filter').value = library.filter
+          renderLibrary()
+        }
+      } else {
+        chip.disabled = true
+      }
+      totalsEl.append(chip)
+    }
+  }
+
+  const query = library.search.trim().toLowerCase()
+  const passes = libraryPredicate(library.filter)
+  const visible = library.views.filter((v) => {
+    if (!passes(v)) return false
+    if (!query) return true
+    const hay = [v.title, v.cwd, v.key].filter(Boolean).join(' ').toLowerCase()
+    return hay.includes(query)
+  })
+
+  $('lib-summary').textContent = `${visible.length} / ${library.views.length}`
+
+  if (visible.length === 0) {
+    rows.replaceChildren(pad(library.views.length === 0
+      ? '还没有任何会话。交接过一次后，会话会出现在这里。'
+      : '没有符合筛选的会话。'))
+    return
+  }
+
+  // Rendered in chunks rather than one replaceChildren of 600 rows: a few hundred
+  // rows of DOM is slow enough to be felt when switching filters.
+  const frag = document.createDocumentFragment()
+  for (const v of visible.slice(0, 500)) frag.append(libraryRow(v))
+  rows.replaceChildren(frag)
+  if (visible.length > 500) {
+    rows.append(pad(`只显示前 500 条（共 ${visible.length}），用搜索缩小范围。`))
+  }
+}
+
+function libraryRow(v) {
+  const row = div('lib-row')
+  row.dataset.key = v.key
+
+  const main = div('lib-main')
+  const title = div('lib-title')
+  title.textContent = v.title || `(无标题) ${v.id}`
+  title.title = v.title || ''
+  main.append(title)
+
+  const meta = div('lib-meta')
+  meta.append(text(v.key))
+  if (v.cwd) meta.append(text(` · ${v.cwd}`))
+  if (v.updatedAt) meta.append(text(` · ${ago(v.updatedAt)}`))
+  main.append(meta)
+
+  const tags = div('lib-tags')
+  // The stage says how far this session has been taken, not how much is on disk.
+  const stage = span(`lib-stage ${v.stage}`)
+  stage.textContent = v.stage
+  tags.append(stage)
+
+  if (v.archive.present) {
+    tags.append(libTag(`归档 ${v.archive.turns ?? '?'} 轮`, 'arch'))
+    // The important badge: the source is gone, so this copy is the only one.
+    if (!v.live) tags.append(libTag('源已不存在', 'orphan'))
+  } else {
+    tags.append(libTag('无归档', 'none'))
+  }
+  if (v.compressed.present) {
+    tags.append(v.compressed.stale ? libTag('压缩已失效', 'stale') : libTag(`压缩 ${v.compressed.layers} 层`, 'ok'))
+  }
+  if (v.wiki.present) tags.append(libTag(v.wiki.mentionsSession ? 'wiki ✓' : 'wiki 未记录', 'wiki'))
+  if (v.transfer.sent) tags.append(libTag(`→ ${v.transfer.latest.target ?? '?'}`, 'sent'))
+  if (v.published) {
+    // Published is a different fact from transferred: transferred means "sent to
+    // one target once", published means "any agent on this machine may read it,
+    // and the mirror keeps following the session".
+    const p = v.published
+    tags.append(libTag(`已发布 ${p.turns ?? '?'} 轮`, 'published'))
+    if (p.sourceGone) tags.append(libTag('源已不存在·镜像为唯一副本', 'orphan'))
+    if (p.truncated) tags.append(libTag('源被压缩过', 'stale'))
+  }
+  main.append(tags)
+
+  const actions = div('lib-actions')
+  const open = document.createElement('button')
+  open.className = 'lib-open'
+  open.textContent = '打开'
+  open.onclick = () => {
+    // Reuse the existing detail pane: one way to read a transcript, not two.
+    setLibraryOpen(false)
+    select(v.key)
+  }
+  actions.append(open)
+
+  // Only a session this install can still read can be published: the mirror needs
+  // a transcript, and a publication with no turns looks successful and says
+  // nothing. The server enforces this too; hiding the button just avoids offering
+  // an action that will be refused.
+  if (v.archive.present || v.live) {
+    const publishButton = document.createElement('button')
+    publishButton.className = v.published ? 'lib-publish on' : 'lib-publish'
+    publishButton.textContent = v.published ? '取消发布' : '发布'
+    publishButton.title = v.published
+      ? '停止让其他 Agent 订阅这个会话'
+      : '让本机任何 Agent 可以订阅这个会话'
+    publishButton.onclick = () => togglePublish(v.key, Boolean(v.published), publishButton)
+    actions.append(publishButton)
+  }
+
+  row.append(main, actions)
+  return row
+}
+
+/**
+ * Publish or withdraw one session.
+ *
+ * The confirmation states the audience in words rather than relying on the button
+ * label: "发布" does not tell anyone that it makes the conversation readable by
+ * every agent on the machine, and that is the part that cannot be taken back.
+ */
+async function togglePublish(key, isPublished, button) {
+  if (!isPublished) {
+    const ok = window.confirm(
+      `发布这个会话？\n\n发布后本机任何 Agent 都能读取它的完整转录。\n之后可以取消发布，但已经读到内容的 Agent 收不回来。`,
+    )
+    if (!ok) return
+  }
+  button.disabled = true
+  try {
+    const res = await fetch('/api/publish', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key, action: isPublished ? 'unpublish' : 'publish' }),
+    })
+    const data = await res.json()
+    if (!data.ok) {
+      window.alert(`失败: ${data.error}`)
+      return
+    }
+    // Reload rather than patching the row: the publish also changes the totals and
+    // the other rows' sort order, and a locally patched row would disagree with
+    // the next poll.
+    await loadLibrary()
+  } catch (err) {
+    window.alert(`失败: ${err.message}`)
+  } finally {
+    button.disabled = false
+  }
+}
+
+/**
+ * A byte count that stays informative when it is small.
+ *
+ * `(bytes / 1MB).toFixed(1)` prints `0.0 MB` for anything under ~50 KB, which is
+ * the whole archive on a fresh install - a number that reads as "nothing" while
+ * there is something.
+ */
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`
+  if (n < 10 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+function libTag(label, kind) {
+  const el = span(`lib-tag ${kind}`)
+  el.textContent = label
+  return el
+}
+
+function setLibraryOpen(open) {
+  library.open = open
+  $('library').hidden = !open
+  document.querySelector('main').hidden = open || batch.open
+  $('lib-open').textContent = open ? '返回面板' : '会话库'
+  // The two full-screen views are alternatives, not layers: leaving batch open
+  // behind the library would make "返回面板" land somewhere unexpected.
+  if (open && batch.open) setBatchOpen(false)
+  if (open) loadLibrary()
+}
+
+$('lib-open').onclick = () => setLibraryOpen(!library.open)
+$('lib-search').oninput = (e) => { library.search = e.target.value; renderLibrary() }
+$('lib-filter').onchange = (e) => { library.filter = e.target.value; renderLibrary() }
 $('batch-search').oninput = (e) => { batch.search = e.target.value; renderBatch() }
 $('batch-source').onchange = (e) => { batch.source = e.target.value; renderBatch() }
 $('batch-hide-noise').onchange = (e) => { batch.hideNoise = e.target.checked; renderBatch() }
 $('batch-hide-sent').onchange = (e) => { batch.hideSent = e.target.checked; renderBatch() }
 $('batch-only-exists').onchange = (e) => { batch.onlyExists = e.target.checked; renderBatch() }
 $('batch-go').onclick = runBatch
+
+/* --------------------------------------------------------------- the tray */
+
+/**
+ * Create the floating "add to context" button once.
+ *
+ * It is positioned against the live selection rather than placed inside a turn,
+ * because a selection can span elements but the button must sit at one place.
+ * Appended to the body so no ancestor's overflow can clip it.
+ */
+function ensureSelectionButton() {
+  if ($('pick-selection')) return $('pick-selection')
+  const button = document.createElement('button')
+  button.id = 'pick-selection'
+  button.className = 'pick-selection'
+  button.hidden = true
+  button.textContent = '+ 加入上下文'
+  button.onmousedown = (event) => {
+    // mousedown, not click: a click would first collapse the selection the button
+    // exists to capture.
+    event.preventDefault()
+    const pick = pickFromSelection(window.getSelection())
+    if (pick) trayAdd(pick)
+    window.getSelection()?.removeAllRanges()
+    updateSelectionButton()
+  }
+  document.body.append(button)
+  return button
+}
+
+// `selectionchange` fires many times per drag. Scrolling it into an animation
+// frame keeps the button following the selection without a layout per event.
+let selectionFrame = null
+document.addEventListener('selectionchange', () => {
+  if (selectionFrame) return
+  selectionFrame = requestAnimationFrame(() => {
+    selectionFrame = null
+    ensureSelectionButton()
+    updateSelectionButton()
+  })
+})
+document.addEventListener('scroll', () => {
+  if ($('pick-selection')) updateSelectionButton()
+}, { passive: true })
+
+$('tray-toggle').onclick = () => {
+  // Collapsing keeps the items: a reader who folds the tray to see the
+  // transcript has not asked to discard what they picked.
+  state.trayOpen = !state.trayOpen
+  $('tray-items').parentElement?.classList.toggle('collapsed', !state.trayOpen)
+  $('tray-toggle').textContent = state.trayOpen ? '−' : '＋'
+  renderTray()
+}
+
+$('tray-clear').onclick = () => {
+  state.tray = []
+  renderTray()
+}
+
+$('tray-send').onclick = async () => {
+  const result = $('tray-result')
+  const button = $('tray-send')
+  if (state.tray.length === 0) {
+    result.hidden = false
+    result.textContent = '没有选中任何内容。'
+    return
+  }
+  button.disabled = true
+  result.hidden = false
+  result.textContent = '正在送入…'
+  try {
+    const res = await fetch('/api/send-selection', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        picks: state.tray,
+        note: $('tray-note').value,
+        target: $('tray-target').value || state.targets[0],
+      }),
+    })
+    const data = await res.json()
+    result.textContent = describeSelection(data)
+    // Cleared only on success. Losing a selection because the target was
+    // misconfigured would mean picking it all again.
+    if (data.ok) {
+      state.tray = []
+      $('tray-note').value = ''
+      renderTray()
+    }
+  } catch (err) {
+    result.textContent = `送入失败: ${err.message}`
+  } finally {
+    button.disabled = false
+  }
+}
+
+/** A one-line honest report of what happened to a selection. */
+function describeSelection(data) {
+  if (!data.ok) return `失败: ${data.error ?? data.detail ?? '未知错误'}`
+  const bits = [`${data.picks} 项 · ${data.chars} 字符`]
+  if (data.manual) bits.push('未自动注入：已写成文件并复制到剪贴板')
+  else bits.push(`已注入 ${data.tier}`)
+  if (data.nextStep) bits.push(data.nextStep)
+  return bits.join(' · ')
+}
 
 // Desktop shell integration: the global hotkey raises the window and focuses
 // the hand-off controls; the tray can jump straight to a session.

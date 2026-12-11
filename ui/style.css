@@ -463,3 +463,181 @@ body.desktop header::after {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
 }
+
+/* ------------------------------------------------------------------ picking */
+/* The id marker inside every map node exists so a click can name the node it hit.
+   It carries no meaning for a reader, so it takes no space and no ink. */
+.markmap .nid { display: none; }
+
+/* In pick mode the cursor says what a click will do, and the map dims slightly so
+   the picked branch reads as the selection rather than the whole drawing. */
+.map-canvas.pick-mode { cursor: crosshair; }
+.map-bar button.map-pick.on { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+
+/* The button that appears beside a text selection. Fixed, because a selection can
+   start in one turn and end in another and the button must sit at one place. */
+.pick-selection {
+  position: fixed; z-index: 50;
+  padding: 4px 10px; font: inherit; font-size: 12px;
+  background: var(--accent); color: var(--bg);
+  border: none; border-radius: 5px; cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+}
+
+/* The tray. Fixed bottom-right so it never scrolls away from the transcript, and
+   narrow enough to leave the reading column readable. */
+#tray {
+  position: fixed; right: 16px; bottom: 16px; z-index: 60;
+  width: min(360px, calc(100vw - 32px));
+  max-height: min(60vh, 520px);
+  display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
+}
+#tray .tray-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 13px;
+}
+#tray .tray-head .spacer { flex: 1; }
+#tray .tray-head button {
+  width: 24px; height: 22px; padding: 0; font: inherit; line-height: 1;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 4px; cursor: pointer;
+}
+#tray-items {
+  list-style: none; margin: 0; padding: 6px 10px;
+  overflow-y: auto; font-size: 12px;
+}
+#tray-items li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+#tray-items li:last-child { border-bottom: none; }
+#tray.collapsed #tray-items, #tray.collapsed .tray-foot { display: none; }
+.tray-item-head { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.tray-item-head .tray-remove {
+  margin-left: auto; padding: 0 5px; font: inherit; line-height: 1;
+  background: none; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 3px; cursor: pointer;
+}
+.tray-item-head .tray-remove:hover { color: var(--warn); border-color: var(--warn); }
+.tray-kind { padding: 0 5px; border-radius: 3px; background: var(--panel-2); color: var(--accent); }
+.tray-kind.branch { color: var(--ok, #6cc98a); }
+.tray-preview { margin-top: 3px; color: var(--text); opacity: 0.85; line-height: 1.35; }
+#tray .tray-foot { padding: 8px 10px; border-top: 1px solid var(--line); }
+#tray textarea {
+  width: 100%; box-sizing: border-box; resize: vertical;
+  padding: 5px 7px; font: inherit; font-size: 12px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px;
+}
+#tray textarea:focus { outline: none; border-color: var(--accent); }
+#tray .tray-actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+#tray .tray-actions .spacer { flex: 1; }
+#tray .tray-actions select {
+  flex: 1; padding: 3px 6px; font: inherit; font-size: 12px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px;
+}
+#tray .tray-actions button {
+  padding: 4px 10px; font: inherit; font-size: 12px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px; cursor: pointer;
+}
+#tray .tray-actions button:hover { border-color: var(--accent); color: var(--accent); }
+#tray #tray-send { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+#tray #tray-send:disabled { opacity: 0.5; cursor: default; }
+#tray #tray-result { margin-top: 6px; font-size: 12px; line-height: 1.4; }
+
+/* ------------------------------------------------------------------ library */
+/* The session library: every session rakko-memo knows about, live or archived.
+   Laid out as a table rather than the live list's cards, because the question
+   here is comparative ("which of these did I archive and which is gone") and a
+   column of badges answers it faster than a column of cards. */
+#library { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px 16px 0; }
+#library[hidden] { display: none; }
+
+.lib-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.lib-bar input[type="search"] {
+  flex: 1 1 260px; min-width: 180px;
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit;
+}
+.lib-bar select {
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit;
+}
+
+.lib-totals { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0; }
+.lib-chip {
+  padding: 3px 10px; font: inherit; font-size: 12px;
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-radius: 12px; cursor: pointer;
+}
+.lib-chip:disabled { cursor: default; color: var(--muted); }
+.lib-chip:not(:disabled):hover { border-color: var(--accent); }
+.lib-chip.on { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+
+.lib-rows { flex: 1; overflow-y: auto; min-height: 0; padding-bottom: 16px; }
+
+.lib-row {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 8px 4px; border-bottom: 1px solid var(--line);
+}
+.lib-row:hover { background: var(--panel); }
+.lib-main { flex: 1; min-width: 0; }
+.lib-title {
+  font-size: 13px; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.lib-meta {
+  margin-top: 2px; font-size: 11px; color: var(--muted);
+  font-family: var(--mono);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.lib-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.lib-tag {
+  padding: 1px 7px; font-size: 11px; border-radius: 3px;
+  background: var(--panel-2); color: var(--muted);
+  border: 1px solid transparent;
+}
+/* Colour carries meaning here: green is usable, amber is degraded, grey is
+   absent. A row that reads all-grey is a session that exists but is not archived,
+   which is exactly what the user needs to notice. */
+.lib-tag.arch { color: var(--accent); }
+.lib-tag.ok { color: var(--ok); }
+.lib-tag.wiki { color: var(--ok); }
+.lib-tag.sent { color: var(--accent); }
+.lib-tag.orphan { color: var(--warn); border-color: var(--warn); }
+.lib-tag.stale { color: var(--warn); }
+.lib-tag.none { color: var(--muted); opacity: 0.7; }
+.lib-stage {
+  padding: 1px 7px; font-size: 11px; border-radius: 3px;
+  background: var(--panel-2); color: var(--text);
+}
+.lib-stage.transferred { background: var(--accent); color: var(--bg); }
+.lib-open {
+  flex: 0 0 auto; padding: 3px 10px; font: inherit; font-size: 12px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px; cursor: pointer;
+}
+.lib-open:hover { border-color: var(--accent); color: var(--accent); }
+
+/* --------------------------------------------------------------- publishing */
+/* "Published" is deliberately a different colour family from "transferred":
+   transferred is one delivery to one target, published is standing access for any
+   agent on the machine. Making them look alike would hide the wider commitment. */
+.lib-tag.published { color: var(--ok); border-color: var(--ok); }
+
+.lib-actions { display: flex; flex-direction: column; gap: 4px; flex: 0 0 auto; }
+.lib-publish {
+  padding: 3px 10px; font: inherit; font-size: 12px;
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px; cursor: pointer;
+}
+.lib-publish:hover { border-color: var(--accent); color: var(--accent); }
+/* Published already: the button withdraws, so it reads as a state, not a call to
+   action. */
+.lib-publish.on { background: var(--ok); color: var(--bg); border-color: var(--ok); }
+.lib-publish.on:hover { opacity: 0.85; color: var(--bg); }
+.lib-publish:disabled { opacity: 0.5; cursor: default; }
