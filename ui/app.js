@@ -571,6 +571,36 @@ function renderSessions() {
     row2.append(text(ago(session.updatedAt)))
     if (session.cost) row2.append(text(`$${session.cost.toFixed(2)}`))
 
+    // A Save button on the row itself.
+    //
+    // The MCP tool exists and works, but it needs the agent to decide to call it. In
+    // practice that means a session is kept only when an agent happens to think of it,
+    // and the user's own judgement - "this one is worth not losing" - has no way in.
+    // This is that way: one click, no agent involved, the transcript on disk.
+    //
+    // Shown only once the status is known, because the button and the status share the
+    // second line and a row without a status already has less to say. A saved session
+    // shows what it is, so the button cannot be pressed twice without knowing.
+    if (session.status) {
+      if (session.kept) {
+        const kept = span('kept-tag')
+        kept.textContent = '已保存'
+        kept.title = '原文已存进 rakko-memo，其他 Agent 读不到'
+        row2.append(kept)
+      } else {
+        const save = document.createElement('button')
+        save.className = 'row-save'
+        save.textContent = '保存'
+        save.title = '把原文存进 rakko-memo。不会让其他 Agent 读到。'
+        save.onclick = (event) => {
+          // The row's own click opens the session; saving must not do both.
+          event.stopPropagation()
+          saveSession(session, save)
+        }
+        row2.append(save)
+      }
+    }
+
     // Title, then what it came to, then the metadata. The preview sits between so the
     // eye reads "what is this / how did it go / when" in one pass.
     if (previewLine) li.append(row1, previewLine, row2)
@@ -2533,6 +2563,50 @@ function libraryRow(v) {
 
   row.append(main, actions)
   return row
+}
+
+/**
+ * Save one session: mirror its transcript, share it with nobody.
+ *
+ * Deliberately no confirmation dialog. Publishing asks first, because it makes a
+ * conversation readable by every agent on the machine and that cannot be taken back.
+ * Saving gives nothing away and is reversible by deleting a directory, so asking
+ * would be friction over nothing - and a dialog on the common action teaches the
+ * reader to dismiss dialogs, which is what makes the publish one useless.
+ *
+ * The button reports what happened in place rather than reloading the row: the list is
+ * paged and re-fetching it would lose the reader's position for a change that affects
+ * one line.
+ */
+async function saveSession(session, button) {
+  button.disabled = true
+  const before = button.textContent
+  button.textContent = '保存中…'
+  try {
+    const res = await fetch('/api/publish', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: session.key, action: 'keep' }),
+    })
+    const data = await res.json()
+    if (!data.ok) {
+      button.disabled = false
+      button.textContent = before
+      // The sentence is the error the server gave, not a generic one: "this session
+      // has no readable turns" is something the reader can act on.
+      button.title = `没保存：${data.error}`
+      return
+    }
+    session.kept = true
+    const kept = span('kept-tag')
+    kept.textContent = '已保存'
+    kept.title = `${data.turns} 轮已存进 rakko-memo，其他 Agent 读不到`
+    button.replaceWith(kept)
+  } catch (err) {
+    button.disabled = false
+    button.textContent = before
+    button.title = `没保存：${err.message}`
+  }
 }
 
 /**

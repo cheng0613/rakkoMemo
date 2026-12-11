@@ -19,6 +19,7 @@ import { displayTitle } from './title.js'
 import { expandPlaceholders } from './glob.js'
 import { createJobQueue } from './jobs.js'
 import { createStatusCache } from './status-cache.js'
+import { publishedSessions } from './publish.js'
 import { projectKey } from './project.js'
 import { previewFromField } from './preview.js'
 
@@ -232,6 +233,17 @@ export class Store {
    */
   listForList({ cwd = null, withStatus = false } = {}) {
     const base = cwd === null ? this.list() : this.list().filter((s) => projectKey(s.cwd) === cwd || (cwd === 'unknown' && !s.cwd))
+    // `kept` distinguishes "archived because it was handed off" from "saved on
+    // purpose". The row shows a Save button until one of them has happened, so the
+    // list has to know which - and it must be the same list the button writes to,
+    // which is why this reads the publish store rather than a flag of its own.
+    //
+    // Read once for the whole list: a directory listing plus one small JSON each,
+    // against a `meta.json` open per row if this were asked per session.
+    const held = new Set()
+    for (const entry of publishedSessions(this.config)) {
+      held.add(`${entry.harness}:${entry.id}`)
+    }
     return base.map((session) => {
       const stored = previewFromField(session.listPreview, session.listPreviewRole)
       // `status` is left null unless asked for.
@@ -244,6 +256,7 @@ export class Store {
       return {
         ...session,
         status,
+        kept: held.has(session.key),
         preview: stored?.text ?? null,
         previewSource: stored?.source ?? null,
       }

@@ -570,7 +570,14 @@ export async function handoffBatch(store, body) {
  */
 export async function togglePublished(store, body) {
   const key = typeof body?.key === 'string' ? body.key : ''
-  const action = body?.action === 'unpublish' ? 'unpublish' : 'publish'
+  // Three actions, and the default is unchanged from when there were two.
+  //
+  // `keep` stores the transcript without putting it in the feed other agents read.
+  // The panel gained a Save button for it, because the MCP tool needs the agent to
+  // decide - which means a session the user wants to keep is kept only if the agent
+  // remembers to say so. A click here is the user saying it.
+  const requested = body?.action
+  const action = requested === 'unpublish' ? 'unpublish' : requested === 'keep' ? 'keep' : 'publish'
   const at = key.indexOf(':')
   if (at === -1) return { ok: false, error: 'key must be harness:id' }
 
@@ -599,15 +606,18 @@ export async function togglePublished(store, body) {
     turns,
     config: store.config,
     note: typeof body?.note === 'string' && body.note.trim() ? body.note.trim() : null,
+    visibility: action === 'keep' ? 'keep' : 'publish',
   })
   return {
     ok: true,
     action,
     key,
     turns: result.meta.turns,
-    // Said every time, not only in documentation: a reader of this response is the
-    // person who just made the session readable by every agent on the machine.
-    audience: result.meta.audience,
+    // `audience` is the sentence the panel shows after the click, so it has to be the
+    // true one: keeping a session and telling the user every agent can now read it
+    // would undo the point of the click.
+    audience: action === 'keep' ? '仅本机存档，其他 Agent 读不到' : result.meta.audience,
+    visibility: result.meta.visibility,
     root: publishRoot(store.config),
   }
 }

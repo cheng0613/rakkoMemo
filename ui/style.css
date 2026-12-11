@@ -254,6 +254,31 @@ aside {
 #sessions li.suggest { box-shadow: inset 3px 0 0 var(--warn); }
 #sessions li.sel.suggest { box-shadow: inset 3px 0 0 var(--accent); }
 
+/* Saving a session from the list. Quiet by default - it is a per-row action on a list
+   of many, and a loud button beside every title would compete with the titles. It
+   becomes visible on hover, the way the row's own affordance does. */
+#sessions .row-save {
+  margin-left: auto;
+  padding: 0 6px;
+  height: 17px;
+  font-size: 10.5px;
+  line-height: 15px;
+  border-radius: 4px;
+  opacity: 0;
+  transition: opacity .12s;
+}
+#sessions li:hover .row-save,
+#sessions .row-save:focus-visible { opacity: 1; }
+#sessions .row-save:disabled { opacity: 1; }
+/* Once saved, always shown: the row should not look identical to one that is not.
+   It is a statement rather than an action, so it is not styled like a button. */
+#sessions .kept-tag {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ok);
+  white-space: nowrap;
+}
+
 /* A preview: how the session ended, under the title that says what it was called.
    Dimmer than the title because it is secondary, and clamped to one line so a long
    reply cannot push the next row off screen. */
