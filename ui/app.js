@@ -41,6 +41,24 @@ const state = {
   // that means "not loaded", and the empty screen must not read it as "this install
   // has no manifests".
   healthLoaded: false,
+  // Grouping. Two levels, and the list shows whichever is current.
+  //
+  // 580 sessions over 97 projects is not a list to scan; it is a list to narrow. The
+  // first level names the projects - session count, turn total, how long ago - and
+  // reading it opens nothing, so it costs nothing (measured 0ms for all 580). The
+  // second level is one project's sessions, which is where a transcript gets read
+  // for a status and where the cost lives.
+  projects: [],
+  projectsLoadedAt: null,
+  // null shows the project list; a project key shows that project's sessions.
+  openProject: null,
+  // Sessions of the open project, with the total so the list can say "50 of 84"
+  // rather than implying the project ends at the page.
+  projectSessions: [],
+  projectTotal: 0,
+  // Folding state per group, remembered across re-renders so a reader who opened the
+  // empty sessions does not have to open them again on the next poll.
+  folds: new Set(),
 }
 
 const $ = (id) => document.getElementById(id)
@@ -75,7 +93,9 @@ async function fillStatuses(sessions) {
     const data = await getJson(`/api/session-status?keys=${encodeURIComponent(asked.join(','))}`)
     const statuses = data.statuses || {}
     let changed = false
-    for (const session of state.sessions) {
+    // Both lists: the flat poll list and the open project's page. A session can be in
+    // either - the same object is not shared, so each has to be filled.
+    for (const session of [...state.sessions, ...state.projectSessions]) {
       const status = statuses[session.key]
       if (!status) continue
       // Only if the row is still showing the same session state it was asked about.
@@ -85,7 +105,9 @@ async function fillStatuses(sessions) {
       changed = true
     }
     if (changed) {
-      renderSessions()
+      // Repaint whichever list is showing. Calling `renderSessions` while the project
+      // list is up is what replaced 97 projects with a column of sessions.
+      if (state.openProject !== null) renderSessions()
       // The welcome pane counts unanswered sessions, so it changes when a status
       // arrives even though no session did.
       renderWelcome()
@@ -143,12 +165,23 @@ async function poll() {
     // cheap - three filters over an array already in memory - and leaving it stale
     // would make the right pane disagree with the left one beside it.
     if (changed) {
-      renderSessions()
+      // Only repaint the list that is actually on screen. `renderSessions` draws the
+      // flat list, so calling it while the project list is showing replaced the
+      // projects with sessions - which is what the first screenshot of this change
+      // showed: "按项目 · 0 个" above a column of sessions.
+      if (state.openProject !== null) renderSessions()
       renderWelcome()
+      // The grouping is derived from the same scan, so it moves when the sessions do.
+      // Not on a timer of its own: that would be a second opinion about the same
+      // facts, and the two would disagree between polls.
+      loadProjects()
     }
     // Recorded before asking, so `fillStatuses` can drop an answer that arrives
     // after the session moved.
-    state.statusAskedAt = Object.fromEntries(data.sessions.map((s) => [s.key, s.updatedAt]))
+    state.statusAskedAt = {
+      ...(state.statusAskedAt || {}),
+      ...Object.fromEntries([...data.sessions, ...state.projectSessions].map((s) => [s.key, s.updatedAt])),
+    }
     fillStatuses(data.sessions)
     // Client discovery is slower than the session poll, so it is fetched
     // separately and its failure must not break the dashboard.
@@ -200,6 +233,155 @@ function sessionsChanged(next) {
   return false
 }
 
+/**
+ * The project list - the first thing on the left.
+ *
+ * Deliberately not a session list. 580 rows cannot be scanned, and the largest group
+ * on this machine is the one with no project at all, so a flat list buries the
+ * projects a reader recognises under rows they cannot name.
+ *
+ * Every number here comes from `/api/projects`, which aggregates objects already in
+ * memory: no transcript is opened and no model is called, so opening the app costs a
+ * request and nothing else.
+ *
+ * `state` decides the label, and it is named by the server rather than inferred here:
+ * a project of 84 sessions holding 0 turns invites a reader in and then has nothing,
+ * so it says 空 rather than "84 个会话".
+ */
+function renderProjects() {
+  const el = $('sessions')
+  el.replaceChildren()
+  const projects = state.projects || []
+
+  if (projects.length === 0) {
+    const li = document.createElement('li')
+    li.className = 'muted'
+    li.textContent = state.projectsLoadedAt ? '没有项目。' : '正在读取项目…'
+    el.append(li)
+    return
+  }
+
+  // Sessions with no working directory are their own group and sort last: it is a
+  // real group of 43, but it is not a project anyone recognises, so it should not
+  // sit above `css-pilot-course-review`.
+  const ordered = [
+    ...projects.filter((p) => p.key !== 'unknown'),
+    ...projects.filter((p) => p.key === 'unknown'),
+  ]
+
+  for (const project of ordered) {
+    const li = document.createElement('li')
+    li.className = 'project'
+    if (project.key === state.openProject) li.classList.add('sel')
+
+    const row1 = div('row1')
+    const name = div('title')
+    name.textContent = project.name
+    name.title = project.key
+    row1.append(name)
+
+    // The state is the label, because it is the thing a reader needs: 84 sessions
+    // with nothing in them and 84 with 20,252 turns look identical by count.
+    if (project.state === 'empty') {
+      const tag = span('badge s-idle')
+      tag.textContent = '空'
+      tag.title = '这个项目的会话都没有消息'
+      row1.append(tag)
+    } else if (project.state === 'mixed' && project.empty > 0) {
+      const tag = span('badge s-idle')
+      tag.textContent = `${project.empty} 个空`
+      tag.title = '组内有一部分会话没有消息，展开后可以折叠'
+      row1.append(tag)
+    }
+    li.append(row1)
+
+    const row2 = div('row2')
+    const meta = span('harness')
+    meta.textContent = `${project.sessions} 个会话`
+    row2.append(meta)
+    if (project.turns > 0) row2.append(text(`${project.turns.toLocaleString()} 轮`))
+    if (project.ageDays !== null) {
+      row2.append(text(project.ageDays === 0 ? '今天' : `${project.ageDays} 天前`))
+    }
+    li.append(row2)
+
+    li.onclick = () => openProject(project.key)
+    el.append(li)
+  }
+}
+
+/**
+ * Open one project: fetch its sessions and show them.
+ *
+ * The fetch is what reads transcripts - for statuses - so it is per project and
+ * bounded by a page. 84 sessions of one project take 1.7s of status work; a page of
+ * 50 costs a third of that, and the rest arrives when the reader asks for it.
+ */
+async function openProject(key) {
+  state.openProject = key
+  state.projectSessions = []
+  state.projectTotal = 0
+  state.listFilter = null
+  renderProjects()
+  buildFilters()
+  const li = document.createElement('li')
+  li.className = 'muted'
+  li.textContent = '正在读取会话…'
+  $('sessions').replaceChildren(li)
+
+  try {
+    const data = await getJson(`/api/sessions?cwd=${encodeURIComponent(key)}&limit=50`)
+    state.projectSessions = data.sessions || []
+    state.projectTotal = data.total ?? state.projectSessions.length
+    renderSessions()
+    fillStatuses(state.projectSessions)
+  } catch (err) {
+    const failed = document.createElement('li')
+    failed.className = 'muted'
+    failed.textContent = `读不到这个项目: ${err.message}`
+    $('sessions').replaceChildren(failed)
+  }
+}
+
+/** Back to the project list. */
+function closeProject() {
+  state.openProject = null
+  state.projectSessions = []
+  state.projectTotal = 0
+  state.listFilter = null
+  renderProjects()
+  buildFilters()
+  if (state.selected) {
+    // The detail pane stays on the session the reader was looking at; going back a
+    // level should not also close what they were reading.
+  }
+}
+
+/**
+ * Load the project list.
+ *
+ * Separate from `poll` because it does not change every four seconds: the grouping is
+ * derived from the same scan, so it refreshes when the sessions do and not on a timer
+ * of its own.
+ */
+async function loadProjects() {
+  try {
+    const data = await getJson('/api/projects')
+    const had = (state.projects || []).length
+    state.projects = data.projects || []
+    state.projectsLoadedAt = Date.now()
+    if (state.openProject === null) {
+      renderProjects()
+      // The bar states how many projects there are, so it has to be redrawn when that
+      // number arrives - otherwise it says "按项目 · 0 个" above 97 of them.
+      if (had !== state.projects.length) buildFilters()
+    }
+  } catch {
+    state.projects = []
+    renderProjects()
+  }
+}
+
 function renderSessions() {
   const el = $('sessions')
   const now = Date.now()
@@ -212,14 +394,17 @@ function renderSessions() {
       case 'recent':
         return s.updatedAt && now - s.updatedAt < RECENT_MS
       case 'unanswered':
-        return Boolean(s.status.unanswered) && !s.status.interrupted
+        return Boolean(s.status?.unanswered) && !s.status?.interrupted
       case 'archive':
         return s.updatedAt && now - s.updatedAt >= ARCHIVE_MS
       default:
         return true
     }
   }
-  const visible = state.sessions.filter((s) => !state.hiddenHarnesses.has(s.harness) && passes(s))
+  // Two sources, one renderer. An open project has its own paged list; otherwise the
+  // flat list from the poll.
+  const source = state.openProject !== null ? state.projectSessions : state.sessions
+  const visible = source.filter((s) => !state.hiddenHarnesses.has(s.harness) && passes(s))
 
   if (visible.length === 0) {
     const li = document.createElement('li')
@@ -238,6 +423,18 @@ function renderSessions() {
     return
   }
 
+  // Folding, before anything is built.
+  //
+  // On this machine 96 sessions have no messages and 159 have under five turns. In a
+  // project of 84, most of which are probes, that is the difference between a list
+  // that fits on a screen and one that does not. They are folded, not dropped: the
+  // count is shown and one click expands it, because a row that silently vanishes is
+  // a row the reader cannot account for.
+  const empty = visible.filter((s) => !s.turnCount)
+  const short = visible.filter((s) => s.turnCount > 0 && s.turnCount < 5)
+  const rest = visible.filter((s) => s.turnCount >= 5)
+  const shown = [...(state.folds.has('empty') ? [] : empty), ...(state.folds.has('short') ? [] : short), ...rest]
+
   // Which titles repeat, so a row can show what distinguishes it.
   //
   // On this machine four sessions are all called `rakkoMemo`, and the row showed
@@ -245,9 +442,9 @@ function renderSessions() {
   // two sessions of the same project. Turn counts differ by an order of magnitude
   // (400 turns versus 2), so they are shown when the title alone is ambiguous.
   const titleCounts = new Map()
-  for (const session of visible) titleCounts.set(session.title, (titleCounts.get(session.title) || 0) + 1)
+  for (const session of shown) titleCounts.set(session.title, (titleCounts.get(session.title) || 0) + 1)
 
-  const items = visible.map((session) => {
+  const items = shown.map((session) => {
     const li = document.createElement('li')
     if (session.key === state.selected) li.classList.add('sel')
     if (session.status?.handoffSuggested) li.classList.add('suggest')
@@ -325,7 +522,34 @@ function renderSessions() {
     return li
   })
 
-  el.replaceChildren(...items)
+  const foldRow = (count, label, key) => {
+    const li = document.createElement('li')
+    li.className = 'fold'
+    const btn = document.createElement('button')
+    btn.textContent = state.folds.has(key) ? `收起 ${count} 个${label}` : `${count} 个${label} · 展开`
+    btn.onclick = () => {
+      if (state.folds.has(key)) state.folds.delete(key)
+      else state.folds.add(key)
+      renderSessions()
+    }
+    li.append(btn)
+    return li
+  }
+
+  const head = []
+  if (empty.length > 0) head.push(foldRow(empty.length, '空会话（没有消息）', 'empty'))
+  if (short.length > 0) head.push(foldRow(short.length, '短会话（少于 5 轮）', 'short'))
+  // "50 of 84" rather than implying the project ends at the page.
+  if (state.openProject !== null && state.projectTotal > shown.length) {
+    const more = document.createElement('li')
+    more.className = 'fold'
+    const note = span('muted')
+    note.textContent = `已显示 ${shown.length} / ${state.projectTotal} 个`
+    more.append(note)
+    head.push(more)
+  }
+
+  el.replaceChildren(...head, ...items)
 }
 
 async function select(key) {
@@ -1713,15 +1937,38 @@ function syncFilterTags() {
 }
 
 function buildFilters() {
-  // The filters are the shapes the data actually has, measured on 730 sessions:
-  // 12 touched in the last week, 81 that ended without a reply, 450 older than a
-  // month. The previous "仅显示建议转接" tag offered 23 sessions of which most were
-  // ten-week-old probe scripts, which is not something to offer.
+  // Two different bars, because the two levels answer different questions.
+  //
+  // On the project list, a filter over sessions is meaningless - 最近一周 across 97
+  // projects is not a thing to click. The bar there is a single line of context. Once
+  // a project is open, the filters apply to its sessions and the way back is what the
+  // reader needs first.
   const el = $('filters')
+  el.replaceChildren()
+
+  if (state.openProject === null) {
+    const note = span('muted')
+    const p = (state.projects || []).find((x) => x.key === state.openProject)
+    note.textContent = `按项目 · ${(state.projects || []).length} 个`
+    el.append(note)
+    if (p) el.append(text(` · ${p.name}`))
+    return
+  }
+
+  const back = document.createElement('button')
+  back.className = 'tag'
+  back.textContent = '← 全部项目'
+  back.onclick = () => {
+    closeProject()
+    buildFilters()
+  }
+  el.append(back)
+
   const add = (label, key) => {
     const tag = span('tag')
     tag.dataset.filter = key
     tag.textContent = label
+    if (state.listFilter === key) tag.classList.add('on')
     tag.onclick = () => {
       state.listFilter = state.listFilter === key ? null : key
       syncFilterTags()
@@ -1751,6 +1998,13 @@ $('refresh').onclick = async () => {
 
 
 buildFilters()
+// The project list first: it is what the reader narrows with, and it costs one
+// request. Sessions load on demand, after a project is opened.
+renderProjects()
+loadProjects().then(() => {
+  // Anything that arrived while the project list was loading is now behind it.
+  if (state.openProject === null) renderProjects()
+})
 renderWelcome()
 poll()
 // Poll on a timer that cannot overlap itself.

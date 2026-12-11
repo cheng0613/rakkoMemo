@@ -254,6 +254,29 @@ aside {
 #sessions li.suggest { box-shadow: inset 3px 0 0 var(--warn); }
 #sessions li.sel.suggest { box-shadow: inset 3px 0 0 var(--accent); }
 
+/* A project row. Same shape as a session row on purpose - the reader moves between
+   the two levels in one column, and a different shape would suggest a different
+   kind of thing was being selected. */
+#sessions li.project .title { font-weight: 560; }
+
+/* A folded group: 96 empty sessions or 159 short ones, closed by default.
+   Rendered as a control rather than a row, because it opens something instead of
+   selecting it - a row that looks selectable but expands is the wrong affordance. */
+#sessions li.fold { padding: 6px 12px; cursor: default; background: var(--panel); border-bottom: 1px solid var(--line); }
+#sessions li.fold:not(:has(button)) { display: flex; align-items: center; }
+#sessions li.fold button {
+  width: 100%;
+  text-align: left;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+#sessions li.fold button:hover { color: var(--text); }
+
 .row1 { display: flex; align-items: center; gap: 6px; }
 .title {
   flex: 1;

@@ -15,6 +15,57 @@
 import { projectKey } from './project.js'
 
 /**
+ * Directory names that are storage addresses rather than projects.
+ *
+ * 47 of the 97 "projects" on this machine were Cindy dialogue UUIDs:
+ * `.../dialogues/2026-12-11/7865fa53-e6a5-4dad-...`. That path is where one
+ * conversation is kept, not a project - each held one or two sessions, and the name
+ * is unreadable and unmemorisable. Calling them projects splits a single agent's
+ * conversations into 47 groups of two, which is worse than one group of 43 they
+ * belong to.
+ *
+ * A UUID, a bare timestamp, or a date is an address. So is a path whose last
+ * segments are only addresses and container names, which is the shape Cindy uses.
+ */
+const ADDRESS_SEGMENT = [
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  /^[0-9a-f]{16,}$/i,
+  /^\d{4}-\d{2}-\d{2}$/,
+  /^\d{6,}$/,
+]
+
+const CONTAINER_SEGMENT = new Set([
+  'dialogues',
+  'dialogue',
+  'sessions',
+  'session',
+  'messages',
+  'history',
+  'chats',
+  'threads',
+  'owners',
+])
+
+/**
+ * Is this working directory an address rather than a project?
+ *
+ * Walks up from the end, skipping container names, and asks whether the first thing
+ * that is not one of those is an address. Only the last stretch is examined: a project
+ * may sit under a path containing a date (`~/work/2026-01-01-run/proj`), and refusing
+ * it because of an ancestor would be wrong.
+ */
+export function isAddressPath(cwd) {
+  if (!cwd) return true
+  const segments = String(cwd).split(/[\\/]+/).filter(Boolean)
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segment = segments[i]
+    if (CONTAINER_SEGMENT.has(segment.toLowerCase())) continue
+    return ADDRESS_SEGMENT.some((pattern) => pattern.test(segment))
+  }
+  return true
+}
+
+/**
  * The name to show for a project.
  *
  * The last path segment, because the full path is unreadable in a list and the last
@@ -23,7 +74,12 @@ import { projectKey } from './project.js'
  * that can be seen is better than rows that silently vanish.
  */
 export function projectName(key) {
-  if (!key || key === 'unknown') return '(无项目)'
+  // Named for what it is rather than for what it lacks. 155 sessions on this machine
+  // land here: 43 with no working directory at all, and 112 that point at a dialogue
+  // UUID - one conversation per directory. Neither is a project, and calling the
+  // group "(无项目)" makes it look like a gap in the data instead of the largest
+  // real collection on the machine.
+  if (!key || key === 'unknown') return '未归属项目的会话'
   const parts = String(key).split(/[\\/]+/).filter(Boolean)
   return parts[parts.length - 1] || key
 }
@@ -42,7 +98,9 @@ export function projectName(key) {
 export function groupByProject(sessions, { now = Date.now() } = {}) {
   const groups = new Map()
   for (const session of sessions || []) {
-    const key = projectKey(session.cwd) || 'unknown'
+    // An address path is grouped as `unknown`, joining the sessions that have no
+    // project at all - which is the true statement about them.
+    const key = isAddressPath(session.cwd) ? 'unknown' : projectKey(session.cwd) || 'unknown'
     let group = groups.get(key)
     if (!group) {
       group = {

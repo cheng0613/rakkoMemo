@@ -15,7 +15,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { groupByProject, projectName } from '../src/projects.js'
+import { groupByProject, projectName, isAddressPath } from '../src/projects.js'
 import { compact, previewFromField, PREVIEW_SOURCES } from '../src/preview.js'
 
 const session = (over = {}) => ({
@@ -40,7 +40,7 @@ test('a project is named by its last path segment', () => {
 test('sessions with no project are a group, not rows that vanish', () => {
   // 43 of them exist on this machine. Dropping them would hide real sessions; the
   // group says what it is.
-  assert.equal(projectName('unknown'), '(无项目)')
+  assert.equal(projectName('unknown'), '未归属项目的会话')
   const groups = groupByProject([session({ cwd: null }), session({ cwd: '' })])
   assert.equal(groups.length, 1)
   assert.equal(groups[0].key, 'unknown')
@@ -109,6 +109,34 @@ test('a session with no timestamp does not claim to be brand new', () => {
 test('grouping empty input is an empty list, not a crash', () => {
   assert.deepEqual(groupByProject([]), [])
   assert.deepEqual(groupByProject(null), [])
+})
+
+test('a dialogue UUID is an address, not a project', () => {
+  // 47 of 97 "projects" on this machine were Cindy dialogue UUIDs, each holding one or
+  // two sessions. Splitting one agent's conversations into 47 unmemorisable groups is
+  // worse than the single group they belong to.
+  assert.equal(isAddressPath('C:/Users/x/AppData/Roaming/Cindy/owners/1283/dialogues/2026-12-11/7865fa53-e6a5-4dad-8f05-152115267f3a'), true)
+  assert.equal(isAddressPath('/work/sessions/1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d'), true)
+  assert.equal(isAddressPath('c:/Users/x/CodeBuddy/20260918151404'), true)
+  assert.equal(isAddressPath('/x/dialogues/2026-12-11'), true)
+})
+
+test('a real project under a dated parent is still a project', () => {
+  // Only the last stretch is examined. Refusing a project because an ancestor
+  // happens to be a date would drop real work.
+  assert.equal(isAddressPath('/work/2026-01-01-run/rakkoMemo'), false)
+  assert.equal(isAddressPath('C:\\Users\\me\\Desktop\\codespace\\rakkoMemo'), false)
+  assert.equal(isAddressPath('/work/loop-forge'), false)
+})
+
+test('an address path joins the unassigned group rather than making a project', () => {
+  const groups = groupByProject([
+    session({ cwd: '/x/dialogues/2026-12-11/7865fa53-e6a5-4dad-8f05-152115267f3a' }),
+    session({ cwd: null }),
+  ])
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].key, 'unknown')
+  assert.equal(groups[0].sessions, 2)
 })
 
 /* -------------------------------------------------------------- preview */
