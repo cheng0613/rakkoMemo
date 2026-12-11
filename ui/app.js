@@ -343,6 +343,38 @@ async function openProject(key) {
   }
 }
 
+/**
+ * Fetch the next page of the open project.
+ *
+ * Appended rather than replaced: the reader scrolled to the bottom to get here, and
+ * putting them back at the top of a list they had already read would lose their
+ * place. Statuses for the new rows arrive separately, as they do for the first page.
+ */
+async function loadMoreSessions() {
+  if (state.openProject === null) return
+  if (state.loadingMore) return
+  state.loadingMore = true
+  try {
+    const offset = state.projectSessions.length
+    const data = await getJson(
+      `/api/sessions?cwd=${encodeURIComponent(state.openProject)}&limit=50&offset=${offset}`,
+    )
+    const added = data.sessions || []
+    // The server may return nothing if the project shrank between requests; appending
+    // an empty array is harmless and the button will stop being drawn.
+    state.projectSessions = [...state.projectSessions, ...added]
+    state.projectTotal = data.total ?? state.projectTotal
+    renderSessions()
+    fillStatuses(added)
+  } catch {
+    // Leave the button in place so the reader can try again, and say so in the bar
+    // rather than replacing the list they are reading.
+    $('scan').textContent = '载入更多失败'
+  } finally {
+    state.loadingMore = false
+  }
+}
+
 /** Back to the project list. */
 function closeProject() {
   state.openProject = null
@@ -564,13 +596,18 @@ function renderSessions() {
   const head = []
   if (empty.length > 0) head.push(foldRow(empty.length, '空会话（没有消息）', 'empty'))
   if (short.length > 0) head.push(foldRow(short.length, '短会话（少于 5 轮）', 'short'))
-  // "50 of 84" rather than implying the project ends at the page.
+  // "50 of 84", and a way to get the rest.
+  //
+  // A page of 50 costs 336ms of status work; the whole project costs 1.7s. So the
+  // first page arrives quickly and the rest is fetched when asked for - which also
+  // means a reader who never scrolls past the first page never pays for it.
   if (state.openProject !== null && state.projectTotal > shown.length) {
     const more = document.createElement('li')
     more.className = 'fold'
-    const note = span('muted')
-    note.textContent = `已显示 ${shown.length} / ${state.projectTotal} 个`
-    more.append(note)
+    const btn = document.createElement('button')
+    btn.textContent = `已显示 ${shown.length} / ${state.projectTotal} 个 · 载入更多`
+    btn.onclick = () => loadMoreSessions()
+    more.append(btn)
     head.push(more)
   }
 
