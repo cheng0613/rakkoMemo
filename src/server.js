@@ -17,6 +17,7 @@ import { compressSession, readCompressed, writeCompressed } from './compress.js'
 import { buildProjectBrief, overviewSource } from './aggregate.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
 import { projectFacts } from './wiki.js'
+import { readSessionPage } from './session-page.js'
 import { transcriptPath, readArchive } from './archive.js'
 import { sessionView, sessionViews, summariseViews, archivedOnly } from './session-view.js'
 import { archiveReport } from './archive-stats.js'
@@ -236,6 +237,23 @@ export function createServer(store) {
               wiki: projectFacts(session.cwd, store.config),
             }),
           )
+        }
+        case '/api/session-page': {
+          // The page rakko-memo wrote about this session - what a handoff left
+          // behind, and what a later reader is meant to start from.
+          //
+          // It was being generated and never shown: six pages existed on disk and
+          // the panel had no way to reach any of them, so the only way to read the
+          // thing this tool produces was to open the folder. Read-only, and a
+          // missing page is a 404 rather than an empty document - "not written yet"
+          // and "written, empty" are different answers.
+          const key = url.searchParams.get('key')
+          if (!key) return send(res, 400, { error: 'missing key' })
+          const entry = store.byKey.get(key)
+          if (!entry) return send(res, 404, { error: 'unknown session' })
+          const page = readSessionPage(store.config, entry.session)
+          if (!page) return send(res, 404, { error: 'no page for this session' })
+          return send(res, 200, { file: page.file, text: page.text })
         }
         case '/api/packet-outline': {
           // What a handoff would include, before it is built.

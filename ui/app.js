@@ -1,5 +1,7 @@
 // Dashboard client. Polls the read-only API; renders sessions and transcripts.
 
+import { renderMarkdown } from './markdown.js'
+
 const POLL_MS = 4000
 const STATE_LABELS = {
   running: '运行中',
@@ -370,7 +372,10 @@ function renderDetail(detail) {
   // this session. It is a view toggle rather than a separate screen because it
   // is about the session already selected.
   const viewBar = div('viewbar')
-  for (const [id, label] of [['transcript', '转录'], ['map', '导图']]) {
+  // `page` is the markdown rakko-memo wrote about this session. It was generated
+  // all along and never reachable from here - the only way to read the artefact
+  // this tool produces was to open the folder.
+  for (const [id, label] of [['transcript', '转录'], ['map', '导图'], ['page', '会话页']]) {
     const button = document.createElement('button')
     button.textContent = label
     button.className = state.detailView === id ? 'on' : ''
@@ -381,6 +386,15 @@ function renderDetail(detail) {
     viewBar.append(button)
   }
   head.append(viewBar)
+
+  if (state.detailView === 'page') {
+    el.classList.remove('map-mode')
+    const holder = div('page-holder')
+    holder.append(pad('读取会话页…'))
+    el.replaceChildren(head, holder)
+    loadSessionPage(detail.key || state.selected, holder)
+    return
+  }
 
   if (state.detailView === 'map') {
     // The class gives `#detail` a definite height so the SVG has something real
@@ -401,6 +415,46 @@ function renderDetail(detail) {
   if (detail.turns.length === 0) nodes.push(pad('（这个会话没有可解析的转录）'))
   el.replaceChildren(...nodes)
   el.scrollTop = 0
+}
+
+
+/**
+ * Show the page written about this session.
+ *
+ * Three outcomes are kept distinct, because they mean different things and a
+ * single "not available" would hide which: the page exists and is shown; the page
+ * has not been written yet (no archive, no compression, so nothing to summarise);
+ * or the page exists but the request failed.
+ *
+ * The "not written yet" case says what would write it, since the answer is a
+ * handoff and that is a thing the reader can do from this screen.
+ */
+async function loadSessionPage(key, holder) {
+  try {
+    const data = await getJson(`/api/session-page?key=${encodeURIComponent(key)}`)
+    const wrap = div('page-body')
+    wrap.append(renderMarkdown(data.text))
+    const foot = div('page-foot')
+    const file = span('muted')
+    file.textContent = data.file
+    foot.append(file)
+    wrap.append(foot)
+    holder.replaceChildren(wrap)
+  } catch (err) {
+    if (/^404/.test(String(err.message))) {
+      const empty = div('page-empty')
+      const h = document.createElement('p')
+      h.textContent = '这个会话还没有会话页。'
+      const why = document.createElement('p')
+      why.className = 'muted'
+      why.textContent =
+        '会话页由交接时生成：归档原文、压缩、写成 wiki 页。把它交给一个 Agent，回来这里就能看到。'
+      empty.append(h, why)
+      holder.replaceChildren(empty)
+      return
+    }
+    holder.replaceChildren(pad(`读不到会话页: ${err.message}`))
+  }
 }
 
 /* ------------------------------------------------------------- mind map */
@@ -842,13 +896,17 @@ function treeToMarkdown(root, ranges) {
  * for - one node stretched to thousands of pixels and pushed the rest of the
  * tree off screen. A node is a signpost; the full text lives in the transcript.
  */
-function clean(text, max = 72) {
-  const flat = String(text ?? '')
+function clean(raw, max = 72) {
+  // `raw`, not `text`: `text()` is the module helper for making a text node. This
+  // one never calls it, so it worked - but two names for one thing is how the bug
+  // in `renderMarkdown` happened, and this is the same shape.
+  const flat = String(raw ?? '')
     .replace(/[`*_\[\]#]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
   return flat.length > max ? `${flat.slice(0, max)}…` : flat
 }
+
 
 
 /**
@@ -2234,6 +2292,16 @@ $('settings-close').onclick = () => setSettingsOpen(false)
 // synthesising a click.
 function honorHash() {
   if (location.hash === '#settings') setSettingsOpen(true)
+  // `#session=<key>&view=page` opens a session on a given tab. Used by the
+  // screenshot check, and it makes a specific page linkable when reporting a
+  // problem - "this page rendered wrong" needs a URL.
+  const params = new URLSearchParams(location.hash.replace(/^#/, ''))
+  const key = params.get('session')
+  if (key) {
+    const view = params.get('view')
+    if (view) state.detailView = view
+    select(key)
+  }
 }
 window.addEventListener('hashchange', honorHash)
 honorHash()

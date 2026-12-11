@@ -100,6 +100,39 @@ button.warn { border-color: var(--warn); color: var(--warn); }
 .set-pill.ok { color: var(--ok); }
 .set-pill.warn { color: var(--warn); }
 
+/* ------------------------------------------------------------- session page */
+
+/* The markdown page written about a session. Rendered by `renderMarkdown`, which
+   builds elements rather than HTML - see the comment there for why. */
+.page-holder { flex: 1; overflow: auto; }
+.page-body { max-width: 780px; padding: 18px 20px 28px; line-height: 1.7; }
+.page-foot { max-width: 780px; padding: 0 20px 20px; font-size: 11px; }
+.page-empty { max-width: 560px; padding: 28px 20px; }
+.page-empty p { margin: 0 0 8px; font-size: 13px; }
+
+/* Headings are one step below their markdown level: the page's own `#` is the
+   title, already shown in the detail header above, so it should not compete. */
+.md { font-size: 13px; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  margin: 20px 0 8px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+.md h1 { font-size: 16px; margin-top: 0; }
+.md h2 { font-size: 14.5px; }
+.md h3 { font-size: 13.5px; }
+.md h4, .md h5, .md h6 { font-size: 12.5px; color: var(--muted); }
+.md p { margin: 0 0 10px; }
+.md ul, .md ol { margin: 0 0 10px; padding-left: 20px; }
+.md li { margin: 3px 0; }
+.md code { font-family: var(--mono); font-size: 11.5px; background: var(--panel-2); padding: 1px 4px; border-radius: 3px; }
+.md pre { background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow-x: auto; margin: 0 0 10px; }
+.md pre code { background: none; padding: 0; }
+/* The generated pages open with a quote explaining what the page is and that it
+   may be stale - worth keeping visually apart from the content it qualifies. */
+.md blockquote { margin: 0 0 12px; padding: 8px 12px; border-left: 2px solid var(--line); color: var(--muted); background: var(--panel); border-radius: 0 6px 6px 0; }
+
 /* The pane before a session is chosen. It is the largest area in the window, so
    it answers the question the app exists for rather than saying "pick one". */
 .welcome { padding: 28px 24px; max-width: 620px; }
