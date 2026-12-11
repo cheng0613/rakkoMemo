@@ -14,3 +14,16 @@ tmp_*.txt
 # Rebuilt from node_modules with `npm run bundle-vendor`. Committing 2 MB of
 # generated bundles would drift from the packages they were built from.
 vendor/
+
+# Screenshots and mock frames from layout experiments. They were never part of
+# the app and the export directory grows by dozens of files per session, so they
+# are kept out rather than curated. `*.png` is broad on purpose: this project has
+# no checked-in images.
+/*.png
+/*.jpg
+/*.webp
+
+# OpenDesign working directory for the design sketches. The sketches themselves
+# are shared through OpenDesign, not through git, and each session leaves a
+# project directory plus every revision beside it.
+opendesign-projects/
