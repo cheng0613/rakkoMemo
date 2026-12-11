@@ -19,6 +19,7 @@ import { publish, unpublish, buildFeed, publishRoot, feedPath, publishedTranscri
 import { installMcp, renderInstall, serverEntry } from '../src/mcp-install.js'
 import { recordTransfer } from '../src/transfers.js'
 import { buildProjectBrief, overviewSource } from '../src/aggregate.js'
+import { displayTitle } from '../src/title.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from '../src/warm.js'
 import { readCompressed, writeCompressed, compressSession } from '../src/compress.js'
 import { discoverClients, correlate } from '../src/clients.js'
@@ -120,6 +121,11 @@ async function scan({ json, limit }) {
   for (const { manifest, session, turns } of all.slice(0, limit)) {
     const ratio = contextRatio(session)
     const ratioText = ratio === null ? '' : ` ${Math.round(ratio * 100)}%ctx`
+    // Same rules as the panel: this command is how a session is found before it
+    // is handed off, so a machine preamble here sends the wrong key to the wrong
+    // place just as readily as it does in the list.
+    const shown = displayTitle(session)
+    const title = shown.isFallback ? `${shown.title} (无标题)` : shown.title
     console.log(
       [
         manifest.id.padEnd(9),
@@ -127,7 +133,7 @@ async function scan({ json, limit }) {
         `${turns.length}turns`.padEnd(8),
         (session.model || '-').slice(0, 26).padEnd(27),
         ratioText.padEnd(7),
-        (session.title || '').replace(/\s+/g, ' ').slice(0, 48),
+        title.slice(0, 48),
       ].join(' '),
     )
   }

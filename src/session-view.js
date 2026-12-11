@@ -24,6 +24,7 @@ import { archiveRoot, transcriptPath } from './archive.js'
 import { compressCacheDir } from './compress.js'
 import { wikiRoot, projectSlug } from './wiki.js'
 import { transferIndex, listTransfers } from './transfers.js'
+import { displayTitle } from './title.js'
 
 /** Filesystem-safe path segment, matching the archive's own scheme. */
 function safeSegment(value) {
@@ -212,11 +213,26 @@ export function sessionView(session, config, { index = null } = {}) {
   if (wiki.present) stage = 'wiki'
   if (transferred.sent) stage = 'transferred'
 
+  // The title a list shows, and whether it is anything anyone wrote.
+  //
+  // The store has already cleaned it, but `archivedOnly` builds records straight
+  // from an archive header and never passes through the store. Cleaning here as
+  // well is not redundant: it is what makes the fallback uniform, so a library
+  // row and a live row for the same session read the same.
+  const shown = displayTitle({
+    title: session.title ?? archive.title ?? null,
+    cwd: session.cwd ?? archive.cwd ?? null,
+    harness: session.harness,
+  })
+
   return {
     key: `${session.harness}:${session.id}`,
     harness: session.harness,
     id: session.id,
-    title: session.title ?? archive.title ?? null,
+    title: shown.title,
+    titleRaw: shown.raw,
+    titleSource: shown.source,
+    titleIsFallback: shown.isFallback,
     cwd: session.cwd ?? archive.cwd ?? null,
     updatedAt: session.updatedAt ?? null,
     stage,

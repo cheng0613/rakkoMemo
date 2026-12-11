@@ -14,6 +14,7 @@ import {
 import { classify } from './status.js'
 import { DEFAULT_CONFIG } from './config.js'
 import { discoverClients, correlate } from './clients.js'
+import { displayTitle } from './title.js'
 
 export class Store {
   /**
@@ -92,6 +93,17 @@ export class Store {
         const key = `${manifest.id}:${session.id}`
         session.key = key
         session.harnessName = manifest.name || manifest.id
+        // Clean the title once here, so every reader gets the same answer.
+        //
+        // Doing it in each endpoint instead is how a list and its detail view
+        // end up showing two different names for one session. `titleRaw` keeps
+        // what the harness actually stored, for callers that need to match on
+        // it; nothing downstream has to re-derive the cleaning rules.
+        const shown = displayTitle(session)
+        session.titleRaw = shown.raw
+        session.title = shown.title
+        session.titleSource = shown.source
+        session.titleIsFallback = shown.isFallback
         sessions.push(session)
         byKey.set(key, { manifest, session })
       }

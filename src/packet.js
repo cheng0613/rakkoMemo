@@ -18,6 +18,7 @@ import { compactJson, formatBytes, renderTurn, truncate } from './schema.js'
 import { redactDeep, hitCount, isMojibake } from './redact.js'
 import { buildPlans, sortItems, statusLabel, streamStage, tally } from './plans.js'
 import { relatedSessions } from './related.js'
+import { cleanTitle } from './title.js'
 
 const run = promisify(execFile)
 
@@ -675,20 +676,25 @@ function renderRelated(session, related) {
  * carrying its "… (+318 chars)" tail. Repeated here, that tail is pure noise:
  * it tells the agent nothing and looks like part of the name. A title that is
  * only a mangled packet or a placeholder is dropped rather than shown.
+ *
+ * The machine-preamble rules live in `title.js` and are not repeated here: a
+ * `[UI language] System note…` title reaching a wiki heading is the same bug as
+ * one reaching the session list, and two implementations would fix it in two
+ * different ways. This function only adds what is specific to being *inside* a
+ * packet - the packet's own front matter is named as such, and the length cap is
+ * tighter because the reader is an agent with a budget.
  */
 export function cleanRelatedTitle(title) {
   if (typeof title !== 'string') return null
-  let text = title
-    .replace(/\s*(?:\.\.\.|…)\s*\(\+?\d+ chars\)\s*$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!text) return null
-  // A title that starts the packet's own front matter is a previous handoff,
-  // not a name for the work.
-  if (/^---\s*source:/.test(text)) return '[交接包内容，无标题]'
+  const { title: cleaned } = cleanTitle(title)
+  if (!cleaned) return null
+  // A title that is the packet's own front matter is a previous handoff, not a
+  // name for the work. `cleanTitle` keeps it (it is someone's text), so it is
+  // named here instead of being shown as the subject.
+  if (/^---\s*source:/.test(cleaned)) return '[交接包内容，无标题]'
   // Plain cut, not `truncate`: that helper appends its own "(+N chars)" tail,
   // which is exactly the noise being removed here.
-  return text.length > 80 ? `${text.slice(0, 80)}…` : text
+  return cleaned.length > 80 ? `${cleaned.slice(0, 80)}…` : cleaned
 }
 
 /**

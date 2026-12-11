@@ -210,8 +210,22 @@ function renderSessions() {
 
     const row1 = div('row1')
     const title = div('title')
+    // A session whose own title is machine text is shown by its project instead.
+    // The marker matters: without it the list implies the harness named this
+    // session, when in fact there was no name to show and this is the folder it
+    // ran in. The full raw title stays in the tooltip rather than being thrown
+    // away, so the original is still recoverable from the list itself.
     title.textContent = session.title || '(无标题)'
-    title.title = session.title || ''
+    if (session.titleIsFallback) {
+      title.classList.add('fallback')
+      const note = span('title-note')
+      note.textContent = '无标题'
+      note.title = session.titleRaw || ''
+      title.append(note)
+    }
+    title.title = session.titleIsFallback
+      ? `${session.title}\n原始标题: ${session.titleRaw || '(空)'}`
+      : session.title || ''
     const badge = span(`badge s-${session.status.state}`)
     badge.textContent = STATE_LABELS[session.status.state] || session.status.state
     row1.append(title, badge)
@@ -262,6 +276,10 @@ function renderDetail(detail) {
   const head = div('detail-head')
   const h2 = document.createElement('h2')
   h2.textContent = detail.title || '(无标题)'
+  if (detail.titleIsFallback) {
+    h2.classList.add('fallback')
+    h2.title = detail.titleRaw ? `原始标题: ${detail.titleRaw}` : ''
+  }
   head.append(h2)
 
   const kv = div('kv')

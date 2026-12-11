@@ -314,3 +314,45 @@ test('viewRoots names every directory the view reads', () => {
   assert.ok(roots.compressed.startsWith(config.relay.dir))
   assert.ok(roots.wiki.length > 0)
 })
+
+// The view is what `/api/session-view` and `/api/library` return, so it is the
+// last place a machine preamble can reach the panel. Cleaning in the store alone
+// would leave `archivedOnly` uncovered - it builds records straight from an
+// archive header and never passes through the store.
+test('a view never hands a machine preamble to the panel', () => {
+  const { config } = tempConfig()
+  const cases = [
+    '<cindy-extra-writable-directories> The user explicitly allowed additional writab… (+2243 chars)',
+    '[UI language] System note appended each turn. This is not a user message. Do not…',
+    '[Session fork · internal context] This conversation was forked by the user from … (+112422 chars)',
+    'You are participating as yourself in a Cindy group chat. Reply to the current re…',
+  ]
+  for (const title of cases) {
+    const view = sessionView(session({ title }), config)
+    assert.ok(!/^</.test(view.title), `preamble leaked: ${view.title}`)
+    assert.equal(view.titleIsFallback, true)
+    assert.equal(view.titleRaw, title, 'the original must still be recoverable')
+    assert.ok(view.title.length > 0, 'a view never returns an empty title')
+  }
+})
+
+test('a view does not show a storage address when the title is machine text', () => {
+  const { config } = tempConfig()
+  const view = sessionView(
+    session({
+      title: '[客户端说明] 系统追加的环境说明，不是用户消息，不要回应或复述。',
+      cwd: 'C:\\Users\\chiaki\\AppData\\Roaming\\Cindy\\owners\\1283f97b66383d541d33\\dialogues\\2026-12-11\\7865fa53-e6a5-4dad-8f05-152115267f3a',
+      harness: 'cindy',
+    }),
+    config,
+  )
+  assert.equal(view.title, 'cindy 会话')
+  assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}/i.test(view.title))
+})
+
+test('a view keeps a title the user wrote', () => {
+  const { config } = tempConfig()
+  const view = sessionView(session({ title: '1992年8月8日出生是庚金嘛' }), config)
+  assert.equal(view.title, '1992年8月8日出生是庚金嘛')
+  assert.equal(view.titleIsFallback, false)
+})

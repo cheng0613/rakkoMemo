@@ -131,6 +131,19 @@ aside {
   white-space: nowrap;
   font-weight: 500;
 }
+
+/* A title that came from the project directory, not from anything anyone wrote.
+   Dimmed so it reads as a stand-in rather than as a name, and paired with a small
+   '无标题' note so the reason is visible without hovering. */
+.title.fallback { color: var(--muted); }
+.title-note {
+  margin-left: 6px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--muted);
+  opacity: .75;
+}
+.detail-head h2.fallback { color: var(--muted); }
 .badge {
   font-size: 10px;
   padding: 1px 6px;
