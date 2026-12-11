@@ -24,7 +24,8 @@
       "parentId": "parent_session_id",
       "updatedAt": "last_activity_at",
       "createdAt": "created_at"
-    }
+    },
+    "countSql": "SELECT session_id AS id, COUNT(*) AS turns FROM messages GROUP BY session_id"
   },
   "messages": {
     "sql": "SELECT role, content, created_at, agent_kind FROM messages WHERE session_id = :id ORDER BY created_at ASC",

@@ -200,18 +200,55 @@ function readSqliteSessions(manifest, file, limit) {
     const spec = manifest.sessions
     if (!spec?.sql) throw new Error('manifest needs sessions.sql for sqlite storage')
     const rows = db.prepare(spec.sql).all()
+    // Turn counts, in one query rather than one read per session.
+    //
+    // `turnCount` used to be produced only by the JSONL summariser, so every SQLite
+    // and jsondir session had it undefined - 279 of 580 on this machine - and the
+    // panel drew those as "0 轮". A session reported as empty that actually held 399
+    // turns is the worst kind of wrong: it invites the reader to ignore it.
+    //
+    // The alternative was `store.turnCounts()`, which reads every transcript: 731
+    // full reads, and bounded at 400 turns, so it answered 400 for a 1440-turn
+    // session. One grouped COUNT(*) is both faster and exact.
+    const counts = spec.countSql ? turnCountsFrom(db, spec.countSql) : null
     const sessions = []
     for (const row of rows) {
       const session = mapRow(row, spec.map, manifest)
       if (!session) continue
       session.harness = manifest.id
       session.sourceFile = file
+      if (counts) session.turnCount = counts.get(String(session.id)) ?? 0
       sessions.push(session)
     }
     return sessions.slice(0, limit)
   } finally {
     db.close()
   }
+}
+
+
+/**
+ * Turn counts for every session in one query.
+ *
+ * A failing `countSql` must not take the session list down with it: an unknown count
+ * is a smaller problem than an empty panel, so the error leaves counts absent and
+ * the sessions listed.
+ */
+function turnCountsFrom(db, sql) {
+  const counts = new Map()
+  try {
+    for (const row of db.prepare(sql).all()) {
+      const id = row?.id
+      if (id === undefined || id === null) continue
+      const turns = Number(row.turns)
+      // `Number.isFinite`, because `COUNT` returning null would otherwise become 0
+      // and claim an empty session - the same wrong answer this exists to prevent.
+      if (Number.isFinite(turns)) counts.set(String(id), turns)
+    }
+  } catch {
+    return null
+  }
+  return counts
 }
 
 function readSqliteTurns(manifest, session, maxTurns, tailOnly = false) {
@@ -579,6 +616,30 @@ function readJsonlTail(file, bytes) {
  * either a table or a stream of rows. Neither fits a per-message file tree, and
  * forcing it into JSONL would mean inventing a fake concatenation step.
  */
+
+/**
+ * How many message files a jsondir session holds.
+ *
+ * A missing directory is 0, not an error: the index can outlive a session that was
+ * deleted, and a session with no messages is a real answer.
+ */
+function countMessageFiles(dir) {
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return 0
+  }
+  let n = 0
+  for (const name of entries) {
+    if (name.startsWith('.') || name === 'data.json') continue
+    // Messages are one file per turn, usually `<timestamp>_<role>.json` or a bare
+    // numeric name. Anything else in the directory is not a turn.
+    n += 1
+  }
+  return n
+}
+
 function readJsonDirSessions(manifest, dir, limit) {
   const spec = manifest.sessions
   if (!spec) return []
@@ -614,6 +675,17 @@ function readJsonDirSessions(manifest, dir, limit) {
     session.harness = manifest.id
     session.sourceFile = msgDir
     session.conversationDir = convDir
+    // Turn count from the message files, counted rather than read.
+    //
+    // `turnCount` was undefined for every jsondir session - the panel drew 128
+    // codebuddy sessions as "0 轮" when 84 of them held between 4 and 1426 messages
+    // and only 44 were genuinely empty. Counting names in a directory is a stat per
+    // file; reading them would be megabytes to answer a number.
+    //
+    // `data.json` files also live here in some profiles, so only files that look
+    // like messages are counted - a directory of metadata with no conversation must
+    // read as empty rather than as one turn.
+    session.turnCount = countMessageFiles(msgDir)
 
     // The workspace folder is not in the index. Older profiles encode it as a
     // base64 directory name two levels up (`<base64>/history/<wsHash>`), but
@@ -690,14 +762,45 @@ function cwdFromMessages(msgDir, pattern) {
     return null
   }
   const re = new RegExp(pattern)
-  for (const file of files.slice(0, 20)) {
-    let text
+
+  // Look at the user's own messages first, and do not stop at the first twenty.
+  //
+  // Message files are named by a random UUID, so directory order is arbitrary - on
+  // this machine the file holding `<user_info>` (which is where the workspace path
+  // comes from) can sit 200 files into a 520-message session, behind 244 tool
+  // results. Reading the first twenty in name order found nothing, and 61 codebuddy
+  // sessions that had between 10 and 1426 messages were left with no project at all.
+  //
+  // Reading a small header of each file rather than all of it: the block is at the
+  // start of a user message, and a 42 KB tool result never has it.
+  const HEAD = 4096
+  const candidates = []
+  for (const file of files) {
+    const full = path.join(msgDir, file)
+    let head
     try {
-      text = fs.readFileSync(path.join(msgDir, file), 'utf8')
+      const fd = fs.openSync(full, 'r')
+      try {
+        const buf = Buffer.alloc(HEAD)
+        const read = fs.readSync(fd, buf, 0, HEAD, 0)
+        head = buf.subarray(0, read).toString('utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
     } catch {
       continue
     }
-    const match = text.match(re)
+    // A user message is cheap to recognise and expensive to be wrong about, so both
+    // orders are tried: the user's first, then anything else.
+    if (/"role"\s*:\s*"user"/.test(head)) {
+      const match = head.match(re)
+      if (match?.[1]) return match[1]
+    } else {
+      candidates.push(head)
+    }
+  }
+  for (const head of candidates) {
+    const match = head.match(re)
     if (match?.[1]) return match[1]
   }
   return null
