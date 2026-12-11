@@ -254,6 +254,19 @@ aside {
 #sessions li.suggest { box-shadow: inset 3px 0 0 var(--warn); }
 #sessions li.sel.suggest { box-shadow: inset 3px 0 0 var(--accent); }
 
+/* A preview: how the session ended, under the title that says what it was called.
+   Dimmer than the title because it is secondary, and clamped to one line so a long
+   reply cannot push the next row off screen. */
+.preview {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* A project row. Same shape as a session row on purpose - the reader moves between
    the two levels in one column, and a different shape would suggest a different
    kind of thing was being selected. */

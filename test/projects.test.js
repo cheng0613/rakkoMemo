@@ -167,10 +167,20 @@ test('a preview is one line and bounded', () => {
   // the rest, which says less than a truncated sentence.
   const preview = previewFromField('- one\n- two\n- three', 'assistant')
   assert.equal(preview.text.includes('\n'), false, 'newlines are flattened')
-  // The list markers stay - they are part of what the reply looked like. What matters
-  // is that the line is not cut at the first item and that it is bounded.
-  assert.equal(preview.text, '- one - two - three')
+  // List markers are stripped along with the rest of the markup: in one line they
+  // read as stray dashes, and the reader wants the words.
+  assert.equal(preview.text, 'one two three')
   assert.equal(previewFromField('x'.repeat(300), 'assistant').text.length, 81, '80 characters plus the ellipsis')
+})
+
+test('markdown and links are stripped, because a row is one line of words', () => {
+  // Measured: 2 of 47 stored previews were nothing but markup, and a long file URL
+  // filled the row while saying less than the words around it.
+  assert.equal(compact('**已定**：抽契约'), '已定：抽契约')
+  assert.equal(compact('## 先分清三种'), '先分清三种')
+  assert.equal(compact('[查看稿件](<C:/Users/x/very/long/path.html>)'), '')
+  assert.equal(compact('已完成。 [稿件](<C:/x/y.html>)'), '已完成。')
+  assert.equal(compact('| a | b |'), 'a b')
 })
 
 test('the ellipsis appears only when something was cut', () => {

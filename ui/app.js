@@ -467,6 +467,28 @@ function renderSessions() {
     title.title = session.titleIsFallback
       ? `${session.title}\n原始标题: ${session.titleRaw || '(空)'}`
       : session.title || ''
+    // A preview, when the harness stored one, as a second line under the title.
+    //
+    // Not a replacement for the title: the title is what the user called the session,
+    // the preview is how it ended. Four sessions here are titled `rakkoMemo` and three
+    // `新项目实施方案决策群`, and the preview is what tells them apart -
+    // `核实完了：我们所有 harness 数据库都是只读打开的` is a subject, `rakkoMemo` is not.
+    //
+    // Only when the harness stored one. Deriving it from the transcript was tried and
+    // measured: 17 usable lines of 49, against 45 of 47 from the stored field. A
+    // fragment is worse than nothing because it reads as a description.
+    const previewLine = session.preview
+      ? (() => {
+          const line = div('preview')
+          line.textContent = session.preview
+          // `reply` means the agent wrote it, `user` means it is the last thing the
+          // user asked. Worth saying, because one answers "what came of this" and the
+          // other "what was I asking".
+          line.title = session.previewSource === 'user' ? `最后一句你说的话：${session.preview}` : `最后一条回复：${session.preview}`
+          return line
+        })()
+      : null
+
     // No status yet means no badge, not a guess.
     //
     // The list is rendered before statuses arrive - that is what keeps it at 2ms
@@ -517,7 +539,10 @@ function renderSessions() {
     row2.append(text(ago(session.updatedAt)))
     if (session.cost) row2.append(text(`$${session.cost.toFixed(2)}`))
 
-    li.append(row1, row2)
+    // Title, then what it came to, then the metadata. The preview sits between so the
+    // eye reads "what is this / how did it go / when" in one pass.
+    if (previewLine) li.append(row1, previewLine, row2)
+    else li.append(row1, row2)
     li.onclick = () => select(session.key)
     return li
   })
