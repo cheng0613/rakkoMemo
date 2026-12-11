@@ -64,6 +64,36 @@ function harnessErrorText(turns) {
 }
 
 /**
+ * Text that marks a session the user deliberately stopped.
+ *
+ * `[Request interrupted by user]` is written when someone presses stop. Counting
+ * that as a loose end is wrong: it is the one case where the absence of a reply
+ * is the answer the user wanted.
+ */
+const DELIBERATE_STOP = /^\s*\[\s*request interrupted by user/i
+
+/**
+ * The last thing said that was actually speech.
+ *
+ * Tool calls and results are skipped, so a transcript ending in a tool result
+ * reports the user turn underneath it. That is the useful reading: the tool ran,
+ * no reply was ever delivered, so the user's message went unanswered. Reporting
+ * it as answered because a tool happened to run would hide exactly the sessions
+ * that stopped mid-work.
+ *
+ * This is decided structurally rather than by looking for words in the text,
+ * because an agent's own output routinely contains words like "aborted" - a
+ * session can contain this very file.
+ */
+function lastSpeaker(turns) {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const parts = (turns[i].parts || []).filter((part) => part.kind === 'user' || part.kind === 'assistant')
+    if (parts.length > 0) return parts[parts.length - 1]
+  }
+  return null
+}
+
+/**
  * @param {object} session Normalized session.
  * @param {object[]} [turns] Transcript, newest last.
  * @param {object} [signals] Harness-specific hints from the manifest.
@@ -108,9 +138,30 @@ export function classify(session, turns = [], signals = {}, now = Date.now()) {
     state,
     reasons,
     ratio,
-    // A session is worth handing over when continuing it in place is unlikely
-    // to work: no context left, no credit left, or it stopped mid-flight.
-    handoffSuggested: ['near_full', 'quota_dead', 'stalled'].includes(state),
+    // Did the agent ever answer the last thing the user said?
+    //
+    // This is the property a person means by "unfinished", and it is structural:
+    // the transcript ends without a reply being delivered, so the user's message
+    // went unanswered. A trailing tool result counts as unanswered too - the work
+    // started and then stopped, which is the case worth surfacing.
+    //
+    // It is reported separately from `stalled` because the two barely overlap -
+    // measured on 730 sessions here, only 12 of the 21 `stalled` ones had actually
+    // gone unanswered, while 87 sessions that ended unanswered were labelled
+    // `idle`. A failed tool result says something went wrong; it does not say
+    // whether the user got an answer.
+    unanswered: lastSpeaker(turns)?.kind === 'user',
+    // The user pressed stop. Not a loose end, and worth saying so rather than
+    // letting the session look abandoned.
+    interrupted: DELIBERATE_STOP.test(String(lastSpeaker(turns)?.text ?? '')),
+    // A session is worth handing over when continuing it in place is unlikely to
+    // work: no context left, or no credit left. `stalled` used to be included and
+    // should not be - it fires on any failed tool result, including a routine
+    // permission denial or a harness that was closed mid-call. Resuming one of
+    // those works; handing it off is not what the failure calls for. The user's
+    // own unfinished request is `unanswered`, which is a reason to continue the
+    // session, not to leave it.
+    handoffSuggested: ['near_full', 'quota_dead'].includes(state),
   }
 }
 

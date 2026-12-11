@@ -90,3 +90,28 @@ test('the store never leaves an empty title for a session it lists', () => {
   }
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+// The scan caches session objects per file, so a store that cleans a title in
+// place edits the cache. That failure is quiet and self-erasing: the second poll
+// cleans an already-cleaned title, `titleRaw` becomes the fallback label, and the
+// fallback flag clears - so a session with no title of its own starts looking like
+// one the user named. It stayed invisible because the label itself reads fine.
+test('re-scanning does not clean a title twice', () => {
+  const { dir, manifestDir } = fixture({
+    a: { title: '[UI language] System note appended each turn. This is not a user message.' },
+  })
+  const store = new Store({ manifestDir, sessionLimit: 100 }).init()
+  const first = store.list()[0]
+  assert.equal(first.titleIsFallback, true)
+  assert.ok(first.titleRaw.startsWith('[UI language]'), 'the raw title is the harness text')
+
+  // Re-scan the way the poll does, several times.
+  store.refresh()
+  store.refresh()
+  const later = store.list()[0]
+  assert.equal(later.title, first.title, 'the shown title must not drift')
+  assert.equal(later.titleIsFallback, true, 'the fallback flag must survive a re-scan')
+  assert.equal(later.titleRaw, first.titleRaw, 'the raw title must stay the harness text')
+
+  fs.rmSync(dir, { recursive: true, force: true })
+})

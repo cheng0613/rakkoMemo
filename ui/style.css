@@ -157,6 +157,9 @@ aside {
 .badge.s-near_full { color: var(--warn); border-color: #5c4a24; background: var(--warn-bg); }
 .badge.s-stalled { color: var(--warn); border-color: #5c4a24; }
 .badge.s-quota_dead { color: var(--bad); border-color: #6b2c30; background: var(--bad-bg); }
+/* A conversation that stopped without an answer. Deliberately quieter than
+   quota_dead: it is a loose end to notice, not a failure to act on now. */
+.badge.unanswered { color: var(--warn); border-color: #5c4a24; }
 
 .row2 {
   display: flex;

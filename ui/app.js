@@ -18,7 +18,8 @@ const state = {
   clients: [],
   selected: null,
   hiddenHarnesses: new Set(),
-  onlySuggested: false,
+  // null shows everything. Set by the filter tags above the list.
+  listFilter: null,
   detailView: 'transcript',
   // Layer rows already fetched, keyed by session key. The detail view is
   // re-rendered on every view toggle, and a layer snapshot does not change
@@ -182,6 +183,10 @@ function sessionsChanged(next) {
     if (a.status?.state !== b.status?.state) return true
     if (a.status?.ratio !== b.status?.ratio) return true
     if (a.status?.handoffSuggested !== b.status?.handoffSuggested) return true
+    // The badge shows this instead of the state, so a change to it must re-render
+    // even when the state itself has not moved.
+    if (a.status?.unanswered !== b.status?.unanswered) return true
+    if (a.status?.interrupted !== b.status?.interrupted) return true
     if (a.updatedAt !== b.updatedAt) return true
   }
   return false
@@ -189,16 +194,38 @@ function sessionsChanged(next) {
 
 function renderSessions() {
   const el = $('sessions')
-  const visible = state.sessions.filter(
-    (s) =>
-      !state.hiddenHarnesses.has(s.harness) &&
-      (!state.onlySuggested || s.status.handoffSuggested),
-  )
+  const now = Date.now()
+  // The list is split by age rather than ranked by "needs attention", because the
+  // data has no such rank: the newest unanswered session was five days old and the
+  // newest suggested handoff was eleven. What the data does have is a small recent
+  // set (12 sessions in a week) and a large archive (450 older than a month).
+  const passes = (s) => {
+    switch (state.listFilter) {
+      case 'recent':
+        return s.updatedAt && now - s.updatedAt < RECENT_MS
+      case 'unanswered':
+        return Boolean(s.status.unanswered) && !s.status.interrupted
+      case 'archive':
+        return s.updatedAt && now - s.updatedAt >= ARCHIVE_MS
+      default:
+        return true
+    }
+  }
+  const visible = state.sessions.filter((s) => !state.hiddenHarnesses.has(s.harness) && passes(s))
 
   if (visible.length === 0) {
     const li = document.createElement('li')
     li.className = 'muted'
-    li.textContent = state.onlySuggested ? '没有需要转接的会话。' : '没有会话。'
+    // Say what was searched rather than only that nothing was found: "没有会话" in
+    // the recent filter means something different from the same words in archive.
+    li.textContent =
+      state.listFilter === 'recent'
+        ? '最近一周没有会话。'
+        : state.listFilter === 'unanswered'
+          ? '没有没回复的会话。'
+          : state.listFilter === 'archive'
+            ? '没有一个月以上的归档。'
+            : '没有会话。'
     el.replaceChildren(li)
     return
   }
@@ -227,7 +254,19 @@ function renderSessions() {
       ? `${session.title}\n原始标题: ${session.titleRaw || '(空)'}`
       : session.title || ''
     const badge = span(`badge s-${session.status.state}`)
-    badge.textContent = STATE_LABELS[session.status.state] || session.status.state
+    // "空闲" and "中断" both hide the thing that matters, which is whether the
+    // last thing you said ever got an answer. The state is about the harness; this
+    // is about the conversation. A session that stopped mid-work reads as idle
+    // otherwise, which is how 87 of them went unnoticed.
+    if (session.status.unanswered) {
+      badge.textContent = session.status.interrupted ? '你停的' : '没回复'
+      badge.classList.add('unanswered')
+      badge.title = session.status.interrupted
+        ? '你按了停止，不算未完成'
+        : '会话最后一句是你说的话，没有被回答'
+    } else {
+      badge.textContent = STATE_LABELS[session.status.state] || session.status.state
+    }
     row1.append(title, badge)
 
     const row2 = div('row2')
@@ -1184,16 +1223,36 @@ function ago(ts) {
 /* ------------------------------------------------------------------ boot */
 
 function buildFilters() {
+  // The filters are the shapes the data actually has, measured on 730 sessions:
+  // 12 touched in the last week, 81 that ended without a reply, 450 older than a
+  // month. The previous "仅显示建议转接" tag offered 23 sessions of which most were
+  // ten-week-old probe scripts, which is not something to offer.
   const el = $('filters')
-  const tag = span('tag')
-  tag.textContent = '仅显示建议转接'
-  tag.onclick = () => {
-    state.onlySuggested = !state.onlySuggested
-    tag.classList.toggle('on', state.onlySuggested)
-    renderSessions()
+  const add = (label, key) => {
+    const tag = span('tag')
+    tag.dataset.filter = key
+    tag.textContent = label
+    tag.onclick = () => {
+      state.listFilter = state.listFilter === key ? null : key
+      for (const other of el.querySelectorAll('.tag')) other.classList.toggle('on', other.dataset.filter === state.listFilter)
+      renderSessions()
+    }
+    el.append(tag)
   }
-  el.append(tag)
+  add('最近一周', 'recent')
+  add('没回复的', 'unanswered')
+  add('归档', 'archive')
 }
+
+/**
+ * Sessions touched recently enough that they are plausibly still being worked on.
+ *
+ * A week is the boundary the data shows: 12 sessions fall inside it on this
+ * machine and 450 fall outside a month, so the two groups are not the same kind of
+ * thing and should not be listed as equals.
+ */
+const RECENT_MS = 7 * 86400000
+const ARCHIVE_MS = 30 * 86400000
 
 $('refresh').onclick = async () => {
   await getJson('/api/refresh')

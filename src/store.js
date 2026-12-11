@@ -91,21 +91,29 @@ export class Store {
       }
       for (const session of list) {
         const key = `${manifest.id}:${session.id}`
-        session.key = key
-        session.harnessName = manifest.name || manifest.id
-        // Clean the title once here, so every reader gets the same answer.
+        // A copy, not a mutation.
         //
-        // Doing it in each endpoint instead is how a list and its detail view
-        // end up showing two different names for one session. `titleRaw` keeps
-        // what the harness actually stored, for callers that need to match on
-        // it; nothing downstream has to re-derive the cleaning rules.
+        // `readSessions` serves these objects from its per-file cache, so writing
+        // to them edits the cache. Cleaning a title in place made the second poll
+        // clean an already-cleaned title: `titleRaw` became the fallback label, the
+        // fallback flag cleared, and a session shown as `rakkoMemo` (no title of
+        // its own) came to look like one the user had named. The list was still
+        // readable, which is why it would not have been noticed - the honesty
+        // marker just quietly disappeared after five seconds.
+        const record = { ...session }
+        record.key = key
+        record.harnessName = manifest.name || manifest.id
+        // Clean once, here, so every reader gets the same answer. Doing it in each
+        // endpoint instead is how a list and its detail view end up showing two
+        // different names for one session. `titleRaw` keeps what the harness
+        // actually stored, for callers that need to match on it.
         const shown = displayTitle(session)
-        session.titleRaw = shown.raw
-        session.title = shown.title
-        session.titleSource = shown.source
-        session.titleIsFallback = shown.isFallback
-        sessions.push(session)
-        byKey.set(key, { manifest, session })
+        record.titleRaw = shown.raw
+        record.title = shown.title
+        record.titleSource = shown.source
+        record.titleIsFallback = shown.isFallback
+        sessions.push(record)
+        byKey.set(key, { manifest, session: record })
       }
     }
 
