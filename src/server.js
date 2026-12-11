@@ -62,10 +62,49 @@ export function createServer(store) {
           // of them takes 2.4s. Scoping to one project makes it 151ms for a screenful
           // and 63ms for the next page - see the notes in `src/preview.js` and
           // `src/projects.js`.
+          const cwd = url.searchParams.get('cwd')
+          const limit = Number(url.searchParams.get('limit')) || null
+          const offset = Number(url.searchParams.get('offset')) || 0
+          const all = store.listForList({ cwd })
+          // Paged here rather than in SQL: the list is already in memory, and a page
+          // is a slice. `total` is reported so the client can say "50 of 84" instead
+          // of implying the project ends where the page does.
+          const page = limit ? all.slice(offset, offset + limit) : all.slice(offset)
           return send(res, 200, {
             lastScanAt: store.lastScanAt,
-            sessions: store.listForList({ cwd: url.searchParams.get('cwd') }),
+            total: all.length,
+            offset,
+            sessions: page,
           })
+        case '/api/session-status': {
+          // Status for a set of sessions, computed after the list is already on
+          // screen.
+          //
+          // Split out because it is the one part of a list that reads transcripts:
+          // 1840ms for one project of 84 sessions. Sending the list first and this
+          // second lets rows appear immediately and gain their badge a moment later,
+          // which is a visible delay rather than a frozen window.
+          //
+          // Accepts `keys` (comma separated) so the client asks for what it drew,
+          // not for what exists. An unknown key is skipped rather than failing the
+          // batch - one stale row must not cost the reader every other badge.
+          const keys = String(url.searchParams.get('keys') || '')
+            .split(',')
+            .map((k) => k.trim())
+            .filter(Boolean)
+          if (keys.length === 0) return send(res, 400, { error: 'missing keys' })
+          // A cap, because this reads a transcript per key and an unbounded list
+          // would let one request block the event loop for seconds.
+          const MAX = 60
+          const asked = keys.slice(0, MAX)
+          const statuses = {}
+          for (const key of asked) {
+            const entry = store.byKey.get(key)
+            if (!entry) continue
+            statuses[key] = store.statusFor(entry.session)
+          }
+          return send(res, 200, { statuses, truncated: keys.length > MAX, asked: asked.length })
+        }
         case '/api/projects':
           // Grouping, which costs nothing: one pass over objects already in memory.
           return send(res, 200, {

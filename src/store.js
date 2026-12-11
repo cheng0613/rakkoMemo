@@ -18,6 +18,7 @@ import path from 'node:path'
 import { displayTitle } from './title.js'
 import { expandPlaceholders } from './glob.js'
 import { createJobQueue } from './jobs.js'
+import { createStatusCache } from './status-cache.js'
 import { projectKey } from './project.js'
 import { previewFromField } from './preview.js'
 
@@ -58,6 +59,9 @@ export class Store {
     // so that every way of starting a server against this store reports the same
     // jobs - the desktop shell and `serve` then behave identically.
     this.jobs = createJobQueue()
+    // Answers rather than transcripts - see `statusFor`. Separate from `_tailCache`
+    // because that one holds turns and can only span a few sessions.
+    this._statusCache = createStatusCache()
   }
 
   /** Load manifests and run a first scan. */
@@ -226,25 +230,42 @@ export class Store {
    * transcript, because it costs nothing and the harness computed it from the
    * message it considered representative.
    */
-  listForList({ cwd = null } = {}) {
+  listForList({ cwd = null, withStatus = false } = {}) {
     const base = cwd === null ? this.list() : this.list().filter((s) => projectKey(s.cwd) === cwd || (cwd === 'unknown' && !s.cwd))
     return base.map((session) => {
-      const entry = this.byKey.get(session.key)
-      const turns = entry ? this.tailFor(session.key, 3) : []
-      const status = classify(session, turns, this.signalsFor(entry))
-      // Only a preview the harness stored. Deriving one from the transcript was
-      // tried and is not good enough: for 49 sessions of one project it produced 17
-      // usable lines, against 75 of 80 from cindy's own `list_preview` field. The
-      // difference is that the harness chose what represents the session, while
-      // reading the last six turns usually lands on a tool call or a fragment -
-      // `ApprovalDialog`, `ww`, an empty markdown table.
-      //
-      // A fragment is worse than the title, because it looks like a description. So
-      // a session with no stored preview keeps its title, and the two are not mixed
-      // in a way that implies they are the same kind of thing.
       const stored = previewFromField(session.listPreview, session.listPreviewRole)
-      return { ...session, status, preview: stored?.text ?? null, previewSource: stored?.source ?? null }
+      // `status` is left null unless asked for.
+      //
+      // Computing it needs the last few turns, which is 1840ms for one project of 84
+      // sessions - the list would not appear for nearly two seconds. So the default
+      // answer reports the session without a status and `/api/session-status` fills
+      // it in beside the render. A missing badge is visible; a guessed one is not.
+      const status = withStatus ? this.statusFor(session) : null
+      return {
+        ...session,
+        status,
+        preview: stored?.text ?? null,
+        previewSource: stored?.source ?? null,
+      }
     })
+  }
+
+  /**
+   * Status for one session, from the cache when nothing has changed.
+   *
+   * The cache holds answers rather than transcripts: 512 small objects instead of
+   * 512 multi-megabyte turn arrays, so it can span more than one project without
+   * costing the memory the transcript cache would.
+   */
+  statusFor(session) {
+    const entry = this.byKey.get(session.key)
+    const stamp = `${session.updatedAt ?? 0}`
+    const cached = this._statusCache.get(session.key, stamp)
+    if (cached !== undefined) return cached
+    const turns = entry ? this.tailFor(session.key, 3) : []
+    const status = classify(session, turns, this.signalsFor(entry))
+    this._statusCache.set(session.key, stamp, status)
+    return status
   }
 
   /**

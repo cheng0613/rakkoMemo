@@ -37,6 +37,10 @@ const state = {
   // view state because `syncViews` reads it, and a `const` further down would be
   // in the temporal dead zone when the first view opens.
   settings: { open: false },
+  // False until the first /api/health response arrives. An empty `harnesses` before
+  // that means "not loaded", and the empty screen must not read it as "this install
+  // has no manifests".
+  healthLoaded: false,
 }
 
 const $ = (id) => document.getElementById(id)
@@ -45,6 +49,51 @@ async function getJson(url) {
   const res = await fetch(url)
   if (!res.ok) throw new Error(`${res.status} ${url}`)
   return res.json()
+}
+
+/**
+ * Fill in statuses after the list is already on screen.
+ *
+ * Status needs each session's last few turns, which is 1.8 s for one project of 84
+ * sessions - so it does not travel with the list. The rows appear first and gain
+ * their badge a moment later.
+ *
+ * Two rules keep this honest:
+ *
+ *   - a row with no status is drawn without a badge. It is not drawn as 空闲.
+ *     "We have not looked yet" and "nothing is happening" are different claims, and
+ *     only one of them is true at that moment.
+ *   - a status is only accepted if the session has not moved since the request. A
+ *     reply that arrives after the session changed describes a conversation that no
+ *     longer exists, and putting it on screen would be worse than leaving it blank.
+ */
+async function fillStatuses(sessions) {
+  const pending = sessions.filter((s) => !s.status).map((s) => s.key)
+  if (pending.length === 0) return
+  const asked = pending.slice(0, 60)
+  try {
+    const data = await getJson(`/api/session-status?keys=${encodeURIComponent(asked.join(','))}`)
+    const statuses = data.statuses || {}
+    let changed = false
+    for (const session of state.sessions) {
+      const status = statuses[session.key]
+      if (!status) continue
+      // Only if the row is still showing the same session state it was asked about.
+      if (state.statusAskedAt?.[session.key] !== session.updatedAt) continue
+      if (session.status) continue
+      session.status = status
+      changed = true
+    }
+    if (changed) {
+      renderSessions()
+      // The welcome pane counts unanswered sessions, so it changes when a status
+      // arrives even though no session did.
+      renderWelcome()
+    }
+  } catch {
+    // A failed status fill leaves rows without badges, which the renderer already
+    // handles. It must not replace the list with an error.
+  }
 }
 
 async function poll() {
@@ -61,6 +110,7 @@ async function poll() {
     // only sessions whose record actually changed are dropped.
     const previous = new Map((state.sessions || []).map((s) => [`${s.harness}:${s.id}`, s.updatedAt]))
     state.harnesses = health.harnesses
+    state.healthLoaded = true
     state.sessions = data.sessions
     state.caps = health.targets || {}
     // Indexed once rather than scanning the whole session list per cached key:
@@ -96,6 +146,10 @@ async function poll() {
       renderSessions()
       renderWelcome()
     }
+    // Recorded before asking, so `fillStatuses` can drop an answer that arrives
+    // after the session moved.
+    state.statusAskedAt = Object.fromEntries(data.sessions.map((s) => [s.key, s.updatedAt]))
+    fillStatuses(data.sessions)
     // Client discovery is slower than the session poll, so it is fetched
     // separately and its failure must not break the dashboard.
   } catch (err) {
@@ -129,6 +183,8 @@ function sessionsChanged(next) {
     if (!a) return true
     if (a.key !== b.key) return true
     if (a.title !== b.title) return true
+    // A status arriving is a change: the row grows a badge where it had none.
+    if (Boolean(a.status) !== Boolean(b.status)) return true
     if (a.status?.state !== b.status?.state) return true
     if (a.status?.ratio !== b.status?.ratio) return true
     if (a.status?.handoffSuggested !== b.status?.handoffSuggested) return true
@@ -194,7 +250,7 @@ function renderSessions() {
   const items = visible.map((session) => {
     const li = document.createElement('li')
     if (session.key === state.selected) li.classList.add('sel')
-    if (session.status.handoffSuggested) li.classList.add('suggest')
+    if (session.status?.handoffSuggested) li.classList.add('suggest')
 
     const row1 = div('row1')
     const title = div('title')
@@ -214,21 +270,30 @@ function renderSessions() {
     title.title = session.titleIsFallback
       ? `${session.title}\n原始标题: ${session.titleRaw || '(空)'}`
       : session.title || ''
-    const badge = span(`badge s-${session.status.state}`)
+    // No status yet means no badge, not a guess.
+    //
+    // The list is rendered before statuses arrive - that is what keeps it at 2ms
+    // instead of 1.8 s. A row awaiting its status is drawn without a badge rather
+    // than with 空闲: "not looked at yet" and "nothing happening" are different
+    // claims, and only one of them is true at that moment.
+    const badge = session.status ? span(`badge s-${session.status.state}`) : null
     // "空闲" and "中断" both hide the thing that matters, which is whether the
     // last thing you said ever got an answer. The state is about the harness; this
     // is about the conversation. A session that stopped mid-work reads as idle
     // otherwise, which is how 87 of them went unnoticed.
-    if (session.status.unanswered) {
-      badge.textContent = session.status.interrupted ? '你停的' : '没回复'
-      badge.classList.add('unanswered')
-      badge.title = session.status.interrupted
-        ? '你按了停止，不算未完成'
-        : '会话最后一句是你说的话，没有被回答'
-    } else {
-      badge.textContent = STATE_LABELS[session.status.state] || session.status.state
+    if (badge) {
+      if (session.status.unanswered) {
+        badge.textContent = session.status.interrupted ? '你停的' : '没回复'
+        badge.classList.add('unanswered')
+        badge.title = session.status.interrupted
+          ? '你按了停止，不算未完成'
+          : '会话最后一句是你说的话，没有被回答'
+      } else {
+        badge.textContent = STATE_LABELS[session.status.state] || session.status.state
+      }
     }
-    row1.append(title, badge)
+    if (badge) row1.append(title, badge)
+    else row1.append(title)
 
     const row2 = div('row2')
     const harness = span('harness')
@@ -236,7 +301,7 @@ function renderSessions() {
       ? `${session.harness}/${session.engine}`
       : session.harness
     row2.append(harness)
-    if (session.status.ratio !== null && session.status.ratio !== undefined) {
+    if (session.status?.ratio !== null && session.status?.ratio !== undefined) {
       const pct = Math.round(session.status.ratio * 100)
       const meter = div('meter')
       if (pct >= 85) meter.classList.add('full')
@@ -1464,6 +1529,13 @@ function renderEmptyState() {
   el.replaceChildren()
 
   const harnesses = state.harnesses || []
+  // An empty array before the first health response is "not loaded yet", not "no
+  // manifests". Saying the install has none would be a claim about the machine made
+  // from a value that has not arrived.
+  if (harnesses.length === 0 && !state.healthLoaded) {
+    el.replaceChildren(pad('正在读取来源…'))
+    return
+  }
   const { unreadable, absent, readable } = classifySources(harnesses)
   // Which case this is decided in one place - `empty-state.js` - rather than by the
   // order of the branches below, so "is a broken source worse than a missing one"
@@ -1553,7 +1625,14 @@ function renderWelcome() {
     return
   }
 
-  const unanswered = all.filter((s) => s.status.unanswered && !s.status.interrupted)
+  // Statuses arrive after the list, so a session may not have one yet.
+  //
+  // Counting `s.status.unanswered` would both throw and, if guarded to `?.`, count
+  // unknown sessions as answered - which is the same mistake as drawing them as
+  // 空闲. They are counted separately and reported, so the number on screen is a
+  // number we actually have.
+  const unanswered = all.filter((s) => s.status?.unanswered && !s.status.interrupted)
+  const unknown = all.filter((s) => !s.status).length
   const recent = all.filter((s) => s.updatedAt && now - s.updatedAt < RECENT_MS)
   const archived = all.filter((s) => s.updatedAt && now - s.updatedAt >= ARCHIVE_MS)
 
@@ -1571,7 +1650,12 @@ function renderWelcome() {
     const box = document.createElement('button')
     box.className = 'welcome-card'
     const n = span('welcome-n')
-    n.textContent = String(count)
+    // A count still being computed is shown as `—`, not as 0.
+    //
+    // "0 没回复的" with "580 在统计" underneath is two true statements that read as
+    // one false one: a reader glances at the number and concludes there is nothing
+    // to answer. The dash says the number is not known yet.
+    n.textContent = count === null ? '—' : String(count)
     const l = span('welcome-l')
     l.textContent = label
     const t = span('welcome-t')
@@ -1583,7 +1667,9 @@ function renderWelcome() {
   }
 
   cards.append(
-    card('没回复的', unanswered.length, '最后一句是你说的话，没有被回答', () => {
+    // `null` while most of the list is still being computed: only claim a count
+    // once it covers what is on screen.
+    card('没回复的', unknown > 0 && unanswered.length === 0 ? null : unanswered.length, unknown > 0 ? `还有 ${unknown} 个在统计` : '最后一句是你说的话，没有被回答', () => {
       state.listFilter = 'unanswered'
       syncFilterTags()
       renderSessions()
