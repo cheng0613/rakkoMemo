@@ -827,6 +827,44 @@ function clean(text, max = 72) {
 }
 
 
+/**
+ * Render what a handoff would include.
+ *
+ * A list, not a form. Each line says what a section is and how big it is, and the
+ * parts that are left out are shown too - an excerpt that silently drops 394 turns
+ * is the thing a reader most needs to know before pressing send.
+ */
+function renderOutline(outline) {
+  const wrap = div('outline')
+  const head = div('outline-head')
+  head.textContent = `这份交接包会包含 ${outline.turns} 轮里的以下内容：`
+  wrap.append(head)
+
+  const list = document.createElement('ul')
+  for (const section of outline.sections) {
+    const li = document.createElement('li')
+    const name = document.createElement('b')
+    name.textContent = section.label
+    const detail = span('muted')
+    detail.textContent = section.detail
+    li.append(name, detail)
+    if (section.pending) {
+      const pending = span('badge')
+      pending.textContent = '生成时才有'
+      li.append(pending)
+    }
+    list.append(li)
+  }
+  wrap.append(list)
+
+  for (const item of outline.omitted ?? []) {
+    const li = div('outline-omit')
+    li.textContent = `${item.label}：${item.detail}`
+    wrap.append(li)
+  }
+  return wrap
+}
+
 /** Target picker plus the hand-off button, and the result of the last run. */
 function renderHandoffBar(detail) {
   const bar = div('handoff')
@@ -868,7 +906,33 @@ function renderHandoffBar(detail) {
   }
   select.onchange = showNote
 
+  // Explain what is about to be SENT, not just how it will be delivered.
+  //
+  // The bar used to describe the mechanism ("会通过 B:cli 自动新建会话并注入上下文")
+  // and nothing about the content, so the only way to learn that a 400-turn session
+  // becomes a six-turn excerpt was to hand it over and read the result. What is
+  // shown here is the packet's shape and what is left out, with no choices to
+  // assemble: the parts are derived, so the honest thing is to show them rather
+  // than ask about them.
   const out = div('handoff-out')
+
+  const peek = document.createElement('button')
+  peek.textContent = '看看要送什么'
+  peek.onclick = async () => {
+    peek.disabled = true
+    out.className = 'handoff-out'
+    out.textContent = '读取中…'
+    try {
+      const { outline } = await getJson(`/api/packet-outline?key=${encodeURIComponent(detail.key)}`)
+      out.replaceChildren(renderOutline(outline))
+      out.className = 'handoff-out'
+    } catch (err) {
+      out.className = 'handoff-out err'
+      out.textContent = `无法读取: ${err.message}`
+    } finally {
+      peek.disabled = false
+    }
+  }
 
   button.onclick = async () => {
     button.disabled = true
@@ -886,7 +950,7 @@ function renderHandoffBar(detail) {
     }
   }
 
-  bar.append(label, select, button)
+  bar.append(label, select, peek, button)
   const wrap = div('handoff-wrap')
   wrap.append(bar, note, out)
   showNote()

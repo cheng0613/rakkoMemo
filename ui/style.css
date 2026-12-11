@@ -284,6 +284,18 @@ body.desktop header::after {
 .handoff-out.warn { color: var(--warn, #d9a441); }
 .handoff-note { font-size: 12px; color: var(--muted); margin: 6px 0; line-height: 1.5; }
 
+/* What a handoff would include. Sized like a list of facts rather than a form:
+   there is nothing here to choose, only something to check before sending. */
+.outline { font-size: 12px; line-height: 1.6; }
+.outline-head { color: var(--muted); margin-bottom: 6px; }
+.outline ul { list-style: none; margin: 0; padding: 0; }
+.outline li { display: flex; align-items: baseline; gap: 8px; padding: 3px 0; }
+.outline li b { font-weight: 500; white-space: nowrap; }
+.outline li .muted { color: var(--muted); }
+/* The parts left out, called out rather than blended in - this is the line that
+   changes whether sending is a good idea. */
+.outline-omit { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
+
 /* Running clients. Distinct from harnesses: a client can be listening while
    rakko-memo has no way to read its sessions, and that gap is the point. */
 #clients { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 0 16px 8px; }

@@ -182,6 +182,134 @@ export async function buildPacket({
 }
 
 /**
+ * What a handoff would include, without building or sending it.
+ *
+ * The panel could offer a handoff but not answer "what am I about to send". The
+ * CLI has `--dry-run`; the interface had nothing, so the only way to find out was
+ * to do it. That is backwards for an action that spends tokens in another agent.
+ *
+ * Deliberately model-free. Everything reported here is derived from the
+ * transcript, the project and the config, so the answer is instant and stable.
+ * The narrative summary is NOT here: it needs an LLM, it is not available
+ * offline, and a preview that waited thirty seconds for a model would not be
+ * used. Instead the caller is told what the summary will come from and whether a
+ * model is available - which is the part that changes the outcome.
+ *
+ * This reports shapes and sizes, never content. The point is to let someone see
+ * that their 400-turn session becomes a six-turn excerpt plus a digest, before
+ * they pay for it - not to make them assemble the packet by hand.
+ */
+export async function packetOutline({
+  session,
+  turns,
+  config,
+  summarizer,
+  sessions,
+  turnCounts,
+  projectBrief = null,
+  totalTurns = null,
+}) {
+  const recentCount = config.packet?.recentTurns ?? 6
+  const recent = pickInformativeTurns(turns, recentCount)
+  const transcript = renderTranscript(turns, config.summarizer?.maxTranscriptChars ?? 60000)
+
+  // How many turns the session actually has, versus how many the packet read.
+  //
+  // These differ: a session can hold 9,394 turns while the read that feeds the
+  // packet is bounded at 400. Reporting only "the other 394" would understate what
+  // is missing by an order of magnitude, on exactly the sessions where the
+  // difference matters most.
+  const read = turns.length
+  const actual = Math.max(Number(totalTurns) || 0, read)
+  const beyondRead = actual - read
+
+  const related = Array.isArray(sessions) ? relatedSessions(sessions, session, { turnCounts }) : []
+  // `buildPlans` returns `{ source, streams, items }`, not an array. Passing no
+  // summarizer skips the model grouping, so this stays instant - the outline
+  // reports the deterministic plan items, which is exactly what the packet will
+  // contain when no model is configured.
+  const plans = await buildPlans({ turns, summarizer: null })
+  const planItems = plans.items ?? []
+  const attachments = attachmentInventory(turns)
+  const tools = toolInventory(turns)
+  const cwdMissing = Boolean(session.cwd) && !fs.existsSync(session.cwd)
+  const git = cwdMissing ? null : await gitState(session.cwd)
+
+  const sections = [
+    {
+      id: 'recent',
+      label: '最近对话原文',
+      // The excerpt is chosen by information value, so saying "6 turns" alone
+      // would understate what a 400-turn session gives up: most of it.
+      detail: `从 ${read} 轮里挑 ${recent.length} 轮完整引用`,
+      count: recent.length,
+    },
+    {
+      id: 'plans',
+      label: '计划与待办',
+      detail: planItems.length ? `${planItems.length} 项` : '这次没有识别到',
+      count: planItems.length,
+    },
+    {
+      id: 'git',
+      label: '代码状态',
+      detail: git ? `${git.branch || '(无分支)'}${git.dirty ? ' · 有未提交改动' : ' · 工作区干净'}` : cwdMissing ? '目录已不存在' : '不是 git 仓库',
+      count: git ? 1 : 0,
+    },
+    {
+      id: 'attachments',
+      label: '附件',
+      detail: attachments.length ? `${attachments.length} 个，只列路径不内嵌` : '无',
+      count: attachments.length,
+    },
+    {
+      id: 'related',
+      label: '同项目的其他会话',
+      detail: related.length ? `${related.length} 个，只有标题和轮数` : '同项目没有其他会话',
+      count: related.length,
+    },
+    {
+      id: 'summary',
+      label: '摘要',
+      detail: projectBrief?.ok
+        ? `用项目简报代替（${projectBrief.sessions?.length ?? 0} 个会话）`
+        : summarizer
+          ? `由模型从 ${transcript.length} 字符转录里写`
+          : '没有可用模型，用固定的降级格式',
+      count: 1,
+      pending: Boolean(summarizer) && !projectBrief?.ok,
+    },
+  ]
+
+  return {
+    turns: actual,
+    readTurns: read,
+    transcriptChars: transcript.length,
+    recentChars: recent.reduce((sum, turn) => sum + (turn.text?.length ?? 0), 0),
+    sections,
+    // What is deliberately left out, because leaving it out silently is how a
+    // reader comes to think they sent more than they did.
+    omitted: [
+      {
+        id: 'excerpt',
+        label: `未进包的 ${read - recent.length} 轮`,
+        detail: '在交接包读过的范围内，但被挑掉了；原文已存档，接手方可以按需读',
+      },
+      ...(beyondRead > 0
+        ? [
+            {
+              id: 'beyond',
+              label: `没读到 ${beyondRead} 轮`,
+              detail: `会话共 ${actual} 轮，交接包只读了最近 ${read} 轮；更早的只在存档里`,
+            },
+          ]
+        : []),
+    ],
+    needsModel: Boolean(summarizer) && !projectBrief?.ok,
+  }
+}
+
+/**
  * Choose the turns worth quoting verbatim.
  *
  * A turn that is nothing but tool calls and results carries no intent, and

@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { renderTurn } from './schema.js'
-import { buildPacket } from './packet.js'
+import { buildPacket, packetOutline } from './packet.js'
 import { Summarizer } from './summarizer.js'
 import { inject, targetCapabilities } from './inject.js'
 import { summarizerReady } from './config.js'
@@ -207,6 +207,30 @@ export function createServer(store) {
               wiki: projectFacts(session.cwd, store.config),
             }),
           )
+        }
+        case '/api/packet-outline': {
+          // What a handoff would include, before it is built.
+          //
+          // Read-only and model-free by construction: it reads the transcript and
+          // the project, reports shapes and sizes, and never calls a summarizer or
+          // writes a packet. A preview that could spend tokens or leave a file
+          // behind would not be safe to open on a click.
+          const key = url.searchParams.get('key')
+          if (!key) return send(res, 400, { error: 'missing key' })
+          const entry = store.byKey.get(key)
+          if (!entry) return send(res, 404, { error: 'unknown session' })
+          const outline = await packetOutline({
+            session: entry.session,
+            turns: store.turnsFor(key) || [],
+            config: store.config,
+            summarizer: summarizerReady(store.config) ? new Summarizer(store.config) : null,
+            sessions: store.sessions,
+            turnCounts: store.turnCounts(),
+            // The read that feeds a packet is bounded; the session may be far
+            // longer. Without this the preview understates what it leaves out.
+            totalTurns: entry.session.turnCount,
+          })
+          return send(res, 200, { outline })
         }
         case '/api/handoff':
           return handoff(store, url.searchParams.get('key'), url.searchParams.get('target') || 'opencode')
