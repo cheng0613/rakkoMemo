@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { writeArchive, readArchive, transcriptPath } from '../src/archive.js'
+import { writeArchive, readArchive, transcriptPath, archiveFiles } from '../src/archive.js'
 import { searchArchive, readArchivedTurns } from '../src/search.js'
 
 const SESSION = { harness: 'pi', id: 'long' }
@@ -204,8 +204,9 @@ test('a headerless archive is excluded from a project filter, not guessed at', (
     turns: [{ role: 'user', at: 1, parts: [{ kind: 'user', text: 'beta' }] }],
     config,
   })
-  // Strip the header to simulate a pre-header archive.
-  const file = transcriptPath(config, { harness: 'pi', id: 'old' })
+  // Strip the header to simulate a pre-header archive. The archive is a directory of
+  // version files now, so the header is removed from the file that carries it.
+  const [file] = archiveFiles(config, { harness: 'pi', id: 'old' })
   const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim())
   fs.writeFileSync(file, lines.slice(1).join('\n') + '\n', 'utf8')
 

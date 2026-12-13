@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
-import { writeArchive, readArchive, transcriptPath } from '../src/archive.js'
+import { writeArchive, readArchive, archiveFiles } from '../src/archive.js'
 import { clearScanCache } from '../src/manifest.js'
 
 const run = promisify(execFile)
@@ -49,7 +49,11 @@ const turn = (i) => ({
  * way. It only appears between processes.
  */
 const WORKER = `
-import { writeArchive } from ${JSON.stringify(path.join(ROOT, 'src', 'archive.js'))}
+import { pathToFileURL } from 'node:url'
+// A bare Windows path is not a valid ESM specifier: \`import from "C:\\..."\` throws
+// ERR_UNSUPPORTED_ESM_URL_SCHEME on every run, which made this test "fail" for a
+// reason that had nothing to do with concurrency.
+const { writeArchive } = await import(pathToFileURL(${JSON.stringify(path.join(ROOT, 'src', 'archive.js'))}).href)
 const [dir, count, pad] = process.argv.slice(2)
 const n = Number(count)
 const start = Number(pad)
@@ -70,17 +74,25 @@ function workerScript() {
   return file
 }
 
-/** Every turn index in the archive, including duplicates, in file order. */
-function archivedIndices(file) {
+/**
+ * Every turn index in the archive, in file order, across all its version files.
+ *
+ * Reads the directory rather than one path: the archive is now a directory of
+ * version files, and a test that looked at a single file would report a clean
+ * result by not looking at most of the data.
+ */
+function archivedIndices(config, session) {
   const out = []
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-    if (!line.trim()) continue
-    try {
-      const row = JSON.parse(line)
-      if (row.type === 'turn') out.push(row.index)
-    } catch {
-      // A line that will not parse is part of the finding, not a test error.
-      out.push('unparseable')
+  for (const file of archiveFiles(config, session)) {
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const row = JSON.parse(line)
+        if (row.type === 'turn') out.push(row.index)
+      } catch {
+        // A line that will not parse is part of the finding, not a test error.
+        out.push('unparseable')
+      }
     }
   }
   return out
@@ -110,9 +122,8 @@ test('two processes archiving the same session at once must not corrupt it', asy
       run(process.execPath, [script, dir, String(all.length), '0']),
     ])
 
-    const threw = results.filter((r) => r.status === 'rejected').map((r) => String(r.reason).slice(0, 90))
-    const file = transcriptPath(config, session)
-    const indices = archivedIndices(file)
+    const threw = results.filter((r) => r.status === 'rejected').map((r) => String(r.reason?.stderr || r.reason).slice(-600))
+    const indices = archivedIndices(config, session)
     const unparseable = indices.filter((i) => i === 'unparseable').length
     const seen = new Set()
     const duplicated = indices.filter((i) => {

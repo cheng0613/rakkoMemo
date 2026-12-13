@@ -66,6 +66,13 @@ const talk = (n, prefix = 'turn') =>
     parts: [{ kind: i % 2 === 0 ? 'user' : 'assistant', text: `${prefix}-${i}` }],
   }))
 
+/** All text of a session's published mirror, across its version files. */
+function publishedArchiveText(config, session) {
+  const read = readPublishedTranscript(config, session)
+  if (!read) throw new Error('no published transcript')
+  return read.turns.map((t) => JSON.stringify(t)).join('\n')
+}
+
 test('publishing writes a record, a transcript, and an entry in the feed', () => {
   const { config } = tempConfig()
   const s = session()
@@ -199,7 +206,9 @@ test('a credential in a published transcript is redacted', () => {
   ]
   publish({ session: s, turns, config })
 
-  const raw = fs.readFileSync(publishedTranscriptPath(config, s), 'utf8')
+  // The mirror is a directory of version files, like the archive it copies. Reading
+  // one path would raise EISDIR now, so the whole set is joined.
+  const raw = publishedArchiveText(config, s)
   assert.ok(!raw.includes('sk-ant-api03-EEEE'), 'a published file is readable by every agent; it must be redacted')
 })
 
@@ -210,7 +219,7 @@ test('a credential on a re-publish is also redacted', () => {
   const leaky = [...talk(2), { role: 'user', at: 9, parts: [{ kind: 'user', text: 'token sk-ant-api03-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF' }] }]
   publish({ session: s, turns: leaky, config })
 
-  const raw = fs.readFileSync(publishedTranscriptPath(config, s), 'utf8')
+  const raw = publishedArchiveText(config, s)
   assert.ok(!raw.includes('sk-ant-api03-FFFF'), 'the appended line must be redacted too')
 })
 

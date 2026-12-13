@@ -20,7 +20,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { dataDir } from './paths.js'
-import { archiveRoot, transcriptPath } from './archive.js'
+import { archiveRoot, transcriptPath, archiveFiles } from './archive.js'
 import { compressCacheDir } from './compress.js'
 import { wikiRoot, projectSlug } from './wiki.js'
 import { transferIndex, listTransfers } from './transfers.js'
@@ -49,15 +49,33 @@ function statOrNull(file) {
  * answer a question the header already answers.
  */
 function archiveLayer(config, session) {
-  const file = transcriptPath(config, session)
-  const stat = statOrNull(file)
-  if (!stat) return { present: false, file }
-  const header = readHeader(file)
+  // A directory of version files, or a single legacy file. `archiveFiles` returns
+  // whichever applies, and an empty list means nothing has been archived - which is
+  // why this cannot simply stat one path any more: the path is now usually a
+  // directory, and `stat` on it succeeds even when it holds no turns.
+  const files = archiveFiles(config, session)
+  if (files.length === 0) return { present: false, file: transcriptPath(config, session) }
+  let bytes = 0
+  let newest = null
+  for (const file of files) {
+    const stat = statOrNull(file)
+    if (!stat) continue
+    bytes += stat.size
+    if (!newest || stat.mtime > newest) newest = stat.mtime
+  }
+  // The header from whichever file has one - the first, unless a replace file
+  // carries a newer description of the same session.
+  let header = null
+  for (const file of files) {
+    const found = readHeader(file)
+    if (found) header = found
+  }
   return {
     present: true,
-    file,
-    bytes: stat.size,
-    archivedAt: stat.mtime.toISOString(),
+    file: files[0],
+    files,
+    bytes,
+    archivedAt: newest ? newest.toISOString() : null,
     turns: header?.turns ?? null,
     title: header?.title ?? null,
     cwd: header?.cwd ?? null,
@@ -281,25 +299,41 @@ export function archivedOnly(config, knownKeys) {
   }
   for (const harness of harnesses) {
     if (harness === 'blobs') continue
-    let files = []
+    let entries = []
     try {
-      files = fs.readdirSync(path.join(root, harness)).filter((f) => f.endsWith('.jsonl'))
+      entries = fs.readdirSync(path.join(root, harness), { withFileTypes: true })
     } catch {
       continue
     }
-    for (const file of files) {
-      const id = file.replace(/\.jsonl$/, '')
+    // Two layouts, and both have to be listed: a session archived before the change
+    // is `<id>.jsonl`, one archived after is `<id>/v0001-….jsonl`. Listing only the
+    // files would hide every session archived since, which is the opposite of what
+    // this function exists to do - it is the only place that knows about sessions the
+    // harness has forgotten.
+    for (const entry of entries) {
+      const isDir = entry.isDirectory()
+      if (!isDir && !entry.name.endsWith('.jsonl')) continue
+      const id = isDir ? entry.name : entry.name.replace(/\.jsonl$/, '')
       const key = `${harness}:${id}`
       if (knownKeys.has(key)) continue
-      const full = path.join(root, harness, file)
-      const header = readHeader(full)
-      const stat = statOrNull(full)
+      const full = isDir ? path.join(root, harness, id) : path.join(root, harness, entry.name)
+      const session = { harness, id }
+      const files = isDir ? archiveFiles(config, session) : [full]
+      if (files.length === 0) continue
+      let header = null
+      let newest = null
+      for (const file of files) {
+        const found = readHeader(file)
+        if (found) header = found
+        const stat = statOrNull(file)
+        if (stat && (!newest || stat.mtime > newest)) newest = stat.mtime
+      }
       out.push({
         harness,
         id,
         title: header?.title ?? null,
         cwd: header?.cwd ?? null,
-        updatedAt: stat ? stat.mtime.toISOString() : null,
+        updatedAt: newest ? newest.toISOString() : null,
       })
     }
   }

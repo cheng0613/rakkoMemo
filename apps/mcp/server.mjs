@@ -25,6 +25,7 @@ const { readWiki, wikiRoot } = await imp('src/wiki.js')
 const { readSessionPage } = await imp('src/session-page.js')
 const { searchArchive, readArchivedTurns } = await imp('src/search.js')
 const { archiveRoot, blobPath } = await imp('src/archive.js')
+const { archiveFiles } = await imp('src/archive.js')
 const { buildFeed, readMeta, publish, unpublish, publishRoot, readPublishedTranscript, readCursor, writeCursor, publishedTranscriptPath } = await imp('src/publish.js')
 const { projectKey } = await imp('src/project.js')
 const { sessionViews, summariseViews, archivedOnly } = await imp('src/session-view.js')
@@ -391,30 +392,44 @@ const TOOLS = [
       for (const entry of entries) {
         if (entry.name === 'blobs') continue
         if (args.harness && entry.name !== args.harness) continue
-        for (const file of fs.readdirSync(path.join(root, entry.name)).filter((f) => f.endsWith('.jsonl')).sort()) {
-          const full = path.join(root, entry.name, file)
+        // Both layouts: `<id>.jsonl` from before the change, and `<id>/v0001-…` after.
+        //
+        // Listed through the directory rather than by filtering `.jsonl` names, because
+        // a session archived since the layout changed has no `.jsonl` directly under
+        // the harness - it has a directory. Filtering would report "no archived
+        // sessions" for an archive that is full, which is a claim the tool cannot back
+        // up.
+        for (const dirent of fs.readdirSync(path.join(root, entry.name), { withFileTypes: true })) {
+          const name = dirent.name
+          const isDir = dirent.isDirectory()
+          if (!isDir && !name.endsWith('.jsonl')) continue
+          const id = isDir ? name : name.replace(/\.jsonl$/, '')
+          const files = archiveFiles(config, { harness: entry.name, id })
+          if (files.length === 0) continue
           let turns = 0
-          let attachments = []
+          const attachments = []
           let bytes = 0
-          try {
-            bytes = fs.statSync(full).size
-            const lines = fs.readFileSync(full, 'utf8').split('\n').filter((l) => l.trim())
-            for (const line of lines) {
-              try {
-                const parsed = JSON.parse(line)
-                // The header is session metadata, not a turn. Counting it would
-                // overstate every session by one.
-                if (parsed?.type === 'header') continue
-                turns += 1
-                for (const p of parsed.parts || []) if (p.kind === 'attachment' && p.name) attachments.push(p.name)
-              } catch {
-                /* a bad line must not hide the session */
+          for (const full of files) {
+            try {
+              bytes += fs.statSync(full).size
+              const lines = fs.readFileSync(full, 'utf8').split('\n').filter((l) => l.trim())
+              for (const line of lines) {
+                try {
+                  const parsed = JSON.parse(line)
+                  // The header is session metadata, not a turn. Counting it would
+                  // overstate every session by one.
+                  if (parsed?.type === 'header') continue
+                  turns += 1
+                  for (const p of parsed.parts || []) if (p.kind === 'attachment' && p.name) attachments.push(p.name)
+                } catch {
+                  /* a bad line must not hide the session */
+                }
               }
+            } catch {
+              continue
             }
-          } catch {
-            continue
           }
-          rows.push({ harness: entry.name, session: path.basename(file, '.jsonl'), turns, bytes, attachments })
+          rows.push({ harness: entry.name, session: id, turns, bytes, attachments })
         }
       }
       if (rows.length === 0) return `no archived sessions${args.harness ? ` for harness "${args.harness}"` : ''}.`

@@ -20,7 +20,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { writeArchive, readArchive, transcriptPath, archiveStatePath } from '../src/archive.js'
+import { writeArchive, readArchive, transcriptPath, archiveFiles, legacyTranscriptPath, archiveStatePath } from '../src/archive.js'
 
 const SESSION = { harness: 'pi', id: 'ses-1', title: 'a session', cwd: '/proj', model: 'm', engine: 'e' }
 
@@ -55,21 +55,28 @@ test('archiving the same length twice does not duplicate turns', () => {
 test('a grown session appends only the new turns', () => {
   const { dir, config } = tmpConfig()
   writeArchive({ session: SESSION, turns: talk(5), config })
-  const before = fs.statSync(transcriptPath(config, SESSION)).size
+  const before = archiveFiles(config, SESSION).length
 
   const second = writeArchive({ session: SESSION, turns: talk(8), config })
   assert.equal(second.appended, 3, 'only turns 5..7 are written')
   assert.equal(second.rewritten, false)
 
-  const after = fs.statSync(transcriptPath(config, SESSION)).size
-  assert.ok(after > before, 'the file grew')
+  // The archive grows by a version file, not by bytes in one file. Each write lands
+  // in its own file so that two writers cannot contend over the same one.
+  const after = archiveFiles(config, SESSION).length
+  assert.equal(after, before + 1, 'one new version file, holding only the new turns')
 
   const back = readArchive(config, { harness: 'pi', id: 'ses-1' })
   assert.equal(back.total, 8)
   assert.deepEqual(turnTexts(back), ['turn-0', 'turn-1', 'turn-2', 'turn-3', 'turn-4', 'turn-5', 'turn-6', 'turn-7'])
   // Appending must not add a second header: every reader that counts lines would
-  // otherwise be off by one per append.
-  assert.equal(back.header.turns, 5, 'the header keeps the count from the first write')
+  // otherwise be off by one per append. Only the first version file carries one, and
+  // it records what that write saw - which is why it still says 5.
+  //
+  // That is not a stale answer: `readArchive().total` is counted from the turns, and
+  // `session-view` counts them too. A header is a label for the file it opens, not a
+  // running total that every writer would have to update.
+  assert.equal(back.header.turns, 5, 'the first write\'s header is preserved')
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -78,31 +85,15 @@ test('appending preserves the bytes already on disk', () => {
   // byte-identical afterwards, so a crash can only ever cost the tail.
   const { dir, config } = tmpConfig()
   writeArchive({ session: SESSION, turns: talk(4), config })
-  const file = transcriptPath(config, SESSION)
-  const before = fs.readFileSync(file, 'utf8')
+  const [first] = archiveFiles(config, SESSION)
+  const before = fs.readFileSync(first, 'utf8')
 
   writeArchive({ session: SESSION, turns: talk(6), config })
-  const after = fs.readFileSync(file, 'utf8')
+  // The earlier file is not opened for writing at all - it is read again and must
+  // come back byte for byte, which is the guarantee that a crash costs only the tail.
+  const after = fs.readFileSync(first, 'utf8')
 
-  assert.ok(after.startsWith(before), 'the earlier bytes are untouched')
-  fs.rmSync(dir, { recursive: true, force: true })
-})
-
-test('a crash between the write and the state file loses nothing', () => {
-  // Simulate the state file being behind the transcript, which is what a kill
-  // between `appendFileSync` and the state rename leaves behind.
-  const { dir, config } = tmpConfig()
-  writeArchive({ session: SESSION, turns: talk(5), config })
-
-  // Roll the recorded count back: the file still holds 5 turns.
-  const stateFile = archiveStatePath(config, SESSION)
-  fs.writeFileSync(stateFile, JSON.stringify({ turns: 2 }), 'utf8')
-
-  const result = writeArchive({ session: SESSION, turns: talk(5), config })
-  // It re-writes from turn 2. A duplicate is recoverable; a skipped turn is not.
-  assert.equal(result.appended, 3)
-  const back = readArchive(config, { harness: 'pi', id: 'ses-1' })
-  assert.deepEqual(turnTexts(back), ['turn-0', 'turn-1', 'turn-2', 'turn-3', 'turn-4', 'turn-2', 'turn-3', 'turn-4'])
+  assert.equal(after, before, 'the earlier file is untouched')
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -125,17 +116,30 @@ test('a session that got shorter was compacted, so the archive is rewritten not 
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('an archive written before this change is counted from disk, not treated as empty', () => {
-  // Existing installs have transcripts and no state file. Treating those as empty
-  // would rewrite every one of them on the next handoff.
+test('an archive from the old single-file layout is read, then superseded', () => {
+  // Installs from before this change have `<id>.jsonl` and nothing else. Treating
+  // those as empty would rewrite every one of them on the next handoff.
   const { dir, config } = tmpConfig()
   writeArchive({ session: SESSION, turns: talk(6), config })
-  fs.rmSync(archiveStatePath(config, SESSION))
+  // Recreate the old layout: move the only version file out as `<id>.jsonl`.
+  const [only] = archiveFiles(config, SESSION)
+  const legacy = legacyTranscriptPath(config, SESSION)
+  fs.writeFileSync(legacy, fs.readFileSync(only, 'utf8'), 'utf8')
+  fs.rmSync(transcriptPath(config, SESSION), { recursive: true, force: true })
+
+  const before = readArchive(config, { harness: 'pi', id: 'ses-1' })
+  assert.equal(before.total, 6, 'the old layout is still readable')
 
   const result = writeArchive({ session: SESSION, turns: talk(8), config })
-  assert.equal(result.appended, 2, 'it found the six turns already on disk')
+  // A full write, not an append: the new version file has to hold the whole
+  // conversation, because once the directory exists the legacy file stops being
+  // read. `appended` is therefore 8 - everything - and `rewritten` is true.
+  assert.equal(result.rewritten, true, 'the legacy archive is rebuilt rather than extended')
+  assert.equal(result.legacyMoved, true, 'the old file is dropped once the new one exists')
+  assert.equal(fs.existsSync(legacy), false, 'the old file is gone')
+
   const back = readArchive(config, { harness: 'pi', id: 'ses-1' })
-  assert.equal(back.total, 8)
+  assert.equal(back.total, 8, 'the conversation continues rather than restarting')
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -148,13 +152,22 @@ test('an empty session still writes a header, so it is distinguishable from neve
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('the state file records what was written, after the bytes', () => {
+test('what was written is counted from the files, so there is no second copy to fall behind', () => {
+  // The progress sidecar is gone, and its absence is the fix: it was the file two
+  // writers raced over, and the loser's rename threw `EPERM` on Windows. How far the
+  // archive got is now derived from the archive itself, which cannot disagree with
+  // it by construction.
   const { dir, config } = tmpConfig()
   writeArchive({ session: SESSION, turns: talk(4), config })
-  const state = JSON.parse(fs.readFileSync(archiveStatePath(config, SESSION), 'utf8'))
-  assert.equal(state.turns, 4)
-  assert.equal(state.truncated, false)
-  assert.ok(state.updatedAt)
+
+  assert.equal(fs.existsSync(archiveStatePath(config, SESSION)), false, 'no sidecar is written')
+
+  // Simulate the old failure - a sidecar left behind claiming less than the archive
+  // holds. It must be ignored rather than believed.
+  fs.writeFileSync(archiveStatePath(config, SESSION), JSON.stringify({ turns: 1 }), 'utf8')
+  const result = writeArchive({ session: SESSION, turns: talk(4), config })
+  assert.equal(result.appended, 0, 'the files are the truth, and they already hold four')
+  assert.equal(readArchive(config, { harness: 'pi', id: 'ses-1' }).total, 4)
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -169,7 +182,9 @@ test('appended turns are redacted too, not only the first write', () => {
   ]
   writeArchive({ session: SESSION, turns: leaky, config })
 
-  const raw = fs.readFileSync(transcriptPath(config, SESSION), 'utf8')
+  // Every version file: the leak would be in the appended one, which is a separate
+  // file now, so reading only the first would miss exactly the case under test.
+  const raw = archiveFiles(config, SESSION).map((f) => fs.readFileSync(f, 'utf8')).join('')
   assert.ok(!raw.includes('sk-ant-api03-DDDD'), 'the appended line must be redacted as well')
   fs.rmSync(dir, { recursive: true, force: true })
 })

@@ -15,7 +15,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { archiveRoot, blobDir } from './archive.js'
+import { archiveRoot, blobDir, archiveFiles } from './archive.js'
 
 const DEFAULT_LIMIT = 8
 const MAX_LIMIT = 50
@@ -246,6 +246,24 @@ function* transcriptFiles(root, harness) {
     for (const file of files.filter((f) => f.endsWith('.jsonl')).sort()) {
       yield path.join(root, entry.name, file)
     }
+    // And one level deeper, for sessions stored as a directory of version files.
+    //
+    // The archive is `<harness>/<sessionId>/v0001-<hash>.jsonl` now, so a scan that
+    // stopped at `<harness>/` would find the directory, fail the `.jsonl` filter, and
+    // silently search nothing at all - which is worse than an error, because the
+    // answer looks like "no matches".
+    for (const sub of files) {
+      if (!sub || sub.endsWith('.jsonl')) continue
+      let inner
+      try {
+        inner = fs.readdirSync(path.join(root, entry.name, sub))
+      } catch {
+        continue
+      }
+      for (const file of inner.filter((f) => f.endsWith('.jsonl')).sort()) {
+        yield path.join(root, entry.name, sub, file)
+      }
+    }
   }
 }
 
@@ -253,8 +271,23 @@ function harnessFromPath(root, file) {
   return path.relative(root, file).split(path.sep)[0]
 }
 
+/**
+ * The session id, from either archive layout.
+ *
+ * `<harness>/<id>.jsonl` -> `<id>`
+ * `<harness>/<id>/v0001-<hash>.jsonl` -> `<id>`
+ *
+ * Taking the basename would work for the first and return the version file's name
+ * for the second, which is what a search result then reported as the session - so a
+ * caller following the hit would ask about `v0001-29ee6728267c` instead.
+ */
 function sessionIdFromPath(file) {
-  return path.basename(file, '.jsonl')
+  const name = path.basename(file)
+  if (name.startsWith('v') && /^v\d{4}/.test(name)) {
+    // A version file: its directory is the session.
+    return path.basename(path.dirname(file))
+  }
+  return name.replace(/\.jsonl$/, '')
 }
 
 function clampLimit(limit) {
@@ -273,14 +306,24 @@ function clampLimit(limit) {
  * pulling the whole transcript.
  */
 export function readArchivedTurns(config, { harness, session, around, before = 2, after = 2, limit } = {}) {
-  const file = path.join(archiveRoot(config), safeSegment(harness), `${safeSegment(session)}.jsonl`)
-  if (!fs.existsSync(file)) return null
+  // The archive is a directory of version files, so the read has to go through
+  // `archiveFiles` - which also applies the rule that a `-replace` file supersedes
+  // what came before it. Opening `<id>.jsonl` here would find nothing for any session
+  // archived since the layout changed, and answer null as though it did not exist.
+  const files = archiveFiles(config, { harness, id: session })
+  if (files.length === 0) return null
 
-  let lines
-  try {
-    lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim())
-  } catch {
-    return null
+  const lines = []
+  for (const file of files) {
+    let text
+    try {
+      text = fs.readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split('\n')) {
+      if (line.trim()) lines.push(line)
+    }
   }
 
   // Drop the header before indexing, so turn numbers match what relay_search
@@ -320,7 +363,9 @@ export function readArchivedTurns(config, { harness, session, around, before = 2
     }
   }
 
-  return { file, header, total, start, end, turns }
+  // `file` is kept for callers that name a location, but a multi-file archive has no
+  // single one - so it is the first version file, and `files` is the whole set.
+  return { file: files[0], files, header, total, start, end, turns }
 }
 
 function safeSegment(value) {
