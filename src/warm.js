@@ -17,6 +17,7 @@
 //   idempotent    Two transfers of the same project must not compress the same
 //                 session twice at once, so in-flight work is keyed and shared.
 
+import { archiveFiles } from './archive.js'
 import { projectKey } from './project.js'
 import { isRelayStub } from './related.js'
 
@@ -177,11 +178,24 @@ export function warmAfterTransfer({ warmer, store, session, turnCounts, limit = 
  */
 export function makeIsWarm({ config, transcriptPath, fs, compress }) {
   return (session) => {
+    // `transcriptPath` is a directory now, so statting it would report the directory's
+    // size - a constant - and every session would look warm or cold for the wrong
+    // reason. Summed over the files that hold turns instead.
+    const files = archiveFiles(config, session)
     let stat = null
-    try {
-      stat = fs.statSync(transcriptPath(config, session))
-    } catch {
-      stat = null
+    if (files.length > 0) {
+      let size = 0
+      let mtimeMs = 0
+      for (const file of files) {
+        try {
+          const s = fs.statSync(file)
+          size += s.size
+          if (s.mtimeMs > mtimeMs) mtimeMs = s.mtimeMs
+        } catch {
+          continue
+        }
+      }
+      stat = { size, mtimeMs }
     }
     return Boolean(compress.readCompressed(config, session, stat, session.updatedAt ?? null))
   }

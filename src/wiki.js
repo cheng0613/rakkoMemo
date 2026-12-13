@@ -33,6 +33,7 @@ import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
 import { projectKey } from './project.js'
 import { cleanRelatedTitle } from './packet.js'
 import { writeSessionPage, sessionPageDir } from './session-page.js'
+import { isAddressPath } from './projects.js'
 
 /**
  * A filesystem-safe, stable slug for a project directory.
@@ -41,7 +42,14 @@ import { writeSessionPage, sessionPageDir } from './session-page.js'
  * has to survive Windows, so the path is normalized before hashing.
  */
 export function projectSlug(cwd) {
-  if (!cwd) return 'unknown'
+  // A storage address is not a project, so it must not become a page named after a
+  // UUID. Cindy keeps one conversation per directory under
+  // `.../dialogues/2026-12-11/<uuid>`, and `path.basename` turned each into its own
+  // page - 47 "projects" of one or two sessions, with names nobody can read or
+  // remember. They belong to the single group that has no project, the same way the
+  // session list groups them.
+  if (!cwd || isAddressPath(cwd)) return 'unknown'
+
   // Keyed on the resolved project, not the literal directory. A linked worktree
   // would otherwise become its own page - the same defect Cindy records in its
   // memory scope resolver, where a worktree shard held no records while the main

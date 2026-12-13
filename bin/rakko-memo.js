@@ -19,6 +19,9 @@ import { publish, unpublish, buildFeed, publishRoot, feedPath, publishedTranscri
 import { installMcp, renderInstall, serverEntry } from '../src/mcp-install.js'
 import { recordTransfer } from '../src/transfers.js'
 import { buildProjectBrief, overviewSource } from '../src/aggregate.js'
+import { groupByProject, isAddressPath } from '../src/projects.js'
+import { projectKey } from '../src/project.js'
+import { archiveFiles } from '../src/archive.js'
 import { displayTitle } from '../src/title.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from '../src/warm.js'
 import { readCompressed, writeCompressed, compressSession } from '../src/compress.js'
@@ -52,6 +55,8 @@ if (command === 'doctor') {
   await verify(options)
 } else if (command === 'wiki') {
   await wiki(options)
+} else if (command === 'digest') {
+  await digest(options)
 } else if (command === 'archive') {
   archive(options)
 } else if (command === 'publish') {
@@ -604,6 +609,183 @@ async function wiki(opts) {
   console.log(`projects ${projects.length}`)
   console.log(`\nTell the next agent to read ${indexFile} first.\n`)
   console.log(index)
+}
+
+/**
+ * Build the project pages nobody ever made, for projects nobody handed off.
+ *
+ *   sessionbus digest [--project <slug>] [--limit <n>] [--max-turns <n>] [--dry-run]
+ *
+ * Every page on this machine was written by a handoff, and there have been almost no
+ * handoffs - so six pages exist for 47 projects, and the memory is empty while 70M
+ * characters of conversation sit on disk. This is the command that closes that gap
+ * without waiting for anyone to change a habit.
+ *
+ * Deliberately bounded, because it spends model calls:
+ *
+ *   --limit          how many sessions to process (default 40)
+ *   --max-turns      cap the transcript read per session (default 400)
+ *
+ * Measured before writing this: 70.1M characters across 580 sessions is about 1,163
+ * model calls, roughly 1.6 hours. The largest 10 projects hold 97% of the characters,
+ * so working outward from the biggest is the cheapest way to find out whether the
+ * result is worth the rest.
+ *
+ * Resumable by construction: a session whose compression cache is still valid is
+ * skipped, so re-running continues rather than repeating.
+ */
+async function digest(opts) {
+  const store = new Store({ manifestDir: MANIFEST_DIR, config, sessionLimit: 2000 }).init()
+  const projects = groupByProject(store.list())
+  const limit = Number(opts.limit ?? 40)
+  const maxTurns = Number(opts['max-turns'] ?? 400)
+  const only = opts.project ?? null
+
+  // Largest projects first: they hold the characters, and a small project proves
+  // nothing about whether this is worth doing for the rest.
+  const ordered = projects
+    .filter((p) => !only || p.key.includes(only) || p.name.toLowerCase() === String(only).toLowerCase())
+    .sort((a, b) => b.turns - a.turns)
+
+  if (ordered.length === 0) {
+    console.log(`no project matches ${only}`)
+    return
+  }
+
+  const summarizer = new Summarizer(config)
+  const available = summarizer.available
+  console.log(`projects  ${ordered.length}${only ? ` (matching ${only})` : ''}`)
+  console.log(`model     ${available ? 'available' : 'NOT configured - pages will have no overview'}`)
+  console.log(`budget    ${limit} sessions, ${maxTurns} turns each`)
+  console.log('')
+
+  let done = 0
+  let skipped = 0
+  let failed = 0
+  let turnsRead = 0
+  const started = Date.now()
+
+  for (const project of ordered) {
+    if (done >= limit) break
+    // Sessions that are worth a page, newest first: an empty session summarises to
+    // nothing and would spend a model call to say so.
+    const sessions = store
+      .list()
+      .filter((s) => projectKeyOf(s.cwd) === project.key && (s.turnCount ?? 0) > 0)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+
+    if (sessions.length === 0) continue
+    console.log(`\n== ${project.name}  (${sessions.length} non-empty sessions) ==`)
+
+    for (const session of sessions) {
+      if (done >= limit) break
+      const key = session.key
+      const entry = store.byKey.get(key)
+      if (!entry) continue
+
+      // Already compressed and unchanged? Skip. This is what makes the command
+      // resumable: a second run costs nothing for the work the first one did.
+      const stat = archiveFingerprint(config, session)
+      const cached = readCompressed(config, session, stat, session.updatedAt ?? null)
+      if (cached) {
+        skipped += 1
+        continue
+      }
+
+      if (opts['dry-run']) {
+        console.log(`  would digest ${key}  ${session.turnCount} turns`)
+        done += 1
+        continue
+      }
+
+      const turns = store.turnsFor(key, { maxTurns }) || []
+      if (turns.length === 0) continue
+      turnsRead += turns.length
+
+      const at = Date.now()
+      try {
+        const compression = await compressSession({ turns, summarizer: available ? summarizer : null, config })
+        // The page records when it was made from, and `compressSession` does not carry
+        // a timestamp - `writeCompressed` adds one to the stored copy. Set it here so
+        // the page and the cache agree about when this snapshot was taken, instead of
+        // the page saying `compressed_at: unknown` and looking unfinished.
+        if (!compression.compressedAt) compression.compressedAt = new Date().toISOString()
+        writeCompressed(config, session, compression, stat, session.updatedAt ?? null)
+        // The page also wants a packet for its structure. Built without a summariser
+        // on purpose: the narrative already came from `compression`, and asking the
+        // model twice for the same session is the cost this command is trying to make
+        // deliberate rather than incidental.
+        const packet = await buildPacket({
+          session,
+          turns,
+          config,
+          summarizer: null,
+          target: 'digest',
+          sessions: store.sessions,
+          turnCounts: new Map(),
+        })
+        writeWiki({
+          session,
+          turns,
+          summary: flattenOverview(compression),
+          packet,
+          config,
+          compression,
+        })
+        done += 1
+        const secs = ((Date.now() - at) / 1000).toFixed(1)
+        console.log(`  ${key}  ${turns.length} turns  ${secs}s  -> ${compression.overview ? 'overview' : 'parts only'}`)
+      } catch (err) {
+        failed += 1
+        console.log(`  ${key}  FAILED: ${err.message}`)
+      }
+    }
+  }
+
+  const minutes = ((Date.now() - started) / 60000).toFixed(1)
+  console.log('')
+  console.log(`digested  ${done}`)
+  console.log(`skipped   ${skipped} (already compressed)`)
+  console.log(`failed    ${failed}`)
+  console.log(`turns     ${turnsRead}`)
+  console.log(`elapsed   ${minutes} min`)
+  if (!opts['dry-run']) {
+    const { root, projects: written } = readWiki(config)
+    console.log(`\nwiki      ${root}`)
+    console.log(`projects  ${written.length}`)
+    console.log('\nA page records what the session said. Check it against the code before')
+    console.log('acting on it - the pages say so themselves.')
+  }
+}
+
+/** The overview if there is one, else the part summaries joined. */
+function flattenOverview(compression) {
+  if (compression?.overview) return compression.overview
+  const parts = (compression?.parts ?? []).map((p) => p.text).filter(Boolean)
+  return parts.length > 0 ? parts.join('\n') : null
+}
+
+/** A session's project key, resolved the same way `groupByProject` does. */
+function projectKeyOf(cwd) {
+  return isAddressPath(cwd) ? 'unknown' : projectKey(cwd) || 'unknown'
+}
+
+/** Size and mtime of a session's archive, summed across its version files. */
+function archiveFingerprint(config, session) {
+  const files = archiveFiles(config, session)
+  if (files.length === 0) return null
+  let size = 0
+  let mtimeMs = 0
+  for (const file of files) {
+    try {
+      const stat = fs.statSync(file)
+      size += stat.size
+      if (stat.mtimeMs > mtimeMs) mtimeMs = stat.mtimeMs
+    } catch {
+      continue
+    }
+  }
+  return { size, mtimeMs }
 }
 
 /**

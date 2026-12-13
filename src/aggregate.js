@@ -1,3 +1,4 @@
+import { archiveFiles } from './archive.js'
 // Cross-session synthesis: what a project knows, not what one conversation did.
 //
 // The handoff summarised a single session. That is the wrong unit for this tool's
@@ -263,6 +264,33 @@ export async function buildProjectBrief({
  * @param {object} options.fs           Filesystem, injectable for tests.
  * @param {object} options.compress     { readCompressed, writeCompressed, compressSession }.
  */
+
+/**
+ * Size and mtime of a session's archive, summed across its version files.
+ *
+ * Null when nothing is archived, which `readCompressed` treats as "use the session's
+ * update time instead" - the same rule as before, now fed a number that means
+ * something.
+ */
+function archiveFingerprint(config, session) {
+  const files = archiveFiles(config, session)
+  if (files.length === 0) return null
+  let size = 0
+  let mtimeMs = 0
+  for (const file of files) {
+    try {
+      const stat = fs.statSync(file)
+      size += stat.size
+      if (stat.mtimeMs > mtimeMs) mtimeMs = stat.mtimeMs
+    } catch {
+      continue
+    }
+  }
+  // A single file's shape, so `readCompressed` needs no change: it compares `size`
+  // and `mtimeMs` and does not care how many files those came from.
+  return { size, mtimeMs }
+}
+
 export function overviewSource({ store, config, summarizer, transcriptPath, fs, compress }) {
   const memo = new Map()
 
@@ -270,12 +298,13 @@ export function overviewSource({ store, config, summarizer, transcriptPath, fs, 
     const key = `${session.harness}:${session.id}`
     if (memo.has(key)) return memo.get(key)
 
-    let stat = null
-    try {
-      stat = fs.statSync(transcriptPath(config, session))
-    } catch {
-      stat = null
-    }
+    // The archive is a directory of version files now, so `stat` on it returns the
+    // directory's own size - a constant - instead of how much transcript there is.
+    // A cache keyed on that constant would look valid after the conversation had
+    // changed again, which is the one thing a compression cache must not do.
+    //
+    // So the fingerprint is summed over the files that actually hold turns.
+    const stat = archiveFingerprint(config, session)
 
     const updatedAt = session.updatedAt ?? null
     {
