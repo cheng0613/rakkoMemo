@@ -169,10 +169,19 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   } else {
     body.push('## 目标', '', firstUserGoal(turns) || '（未识别）', '')
   }
-  const decisions = mergeDecisions(priorDecisions, extractDecisions(turns))
+  // Each decision carries its provenance, and a disagreement is shown rather than
+  // resolved. The reader is an agent that will act on this; a page that picks one side
+  // of a contradiction without saying so is a page that produces confident mistakes.
+  const decisions = mergeDecisions(priorDecisions, extractDecisions(turns), {
+    session: session.id,
+    at: session.updatedAt ?? null,
+  })
   if (decisions.length) {
     body.push('## 已定决策', '')
-    for (const d of decisions) body.push(`- ${d}`)
+    if (decisions.some((d) => d.conflictsWith?.length)) {
+      body.push('> 带 ⚠ 的条目与后来的会话不一致。两条都保留——哪条有效取决于现在的代码，', '> 用下面的轮次和会话号核对原文。', '')
+    }
+    for (const d of decisions) body.push(renderDecision(d))
     body.push('')
   }
 
@@ -289,16 +298,93 @@ function writePage(projectFile, page, previous) {
  * ignores whitespace and punctuation, so a comma difference does not create two
  * entries for one decision.
  */
-function mergeDecisions(prior, incoming) {
-  const seen = new Map()
-  for (const item of [...(incoming ?? []), ...(prior ?? [])]) {
-    const text = String(item ?? '').trim()
-    if (!text) continue
-    const key = text.toLowerCase().replace(/[\s。，,.、；;：:]+/g, '')
-    if (!key || seen.has(key)) continue
-    seen.set(key, text)
+/**
+ * Merge the decisions this write found into the ones the page already carried.
+ *
+ * Two things changed here, and both are about the difference between a memory and a
+ * transcript.
+ *
+ * First, every entry keeps where it came from: the session, the turn, and the time
+ * the turn was written. A decision with no provenance is a claim the reader has to
+ * accept on trust, and this page is read by agents that will act on it.
+ *
+ * Second, a contradiction across sessions is KEPT, both sides, marked. Within one
+ * session the newer statement simply wins - that is a revision, and the older text is
+ * noise. Across sessions it is not a revision but a disagreement, and silently
+ * choosing one is how a page ends up confidently wrong. Measured on `rakko-agent`,
+ * the accumulated decisions contradict each other in places; nothing on the page said
+ * so.
+ *
+ * The mark is a warning line, not a deletion. A reader decides which side is current,
+ * and a model that could decide became optional rather than load-bearing.
+ */
+function mergeDecisions(prior, incoming, source = {}) {
+  const entries = []
+  const add = (item, from) => {
+    const text = typeof item === 'string' ? item : String(item?.text ?? '')
+    const trimmed = text.trim()
+    if (!trimmed) return
+    entries.push({
+      text: trimmed,
+      key: decisionKey(trimmed),
+      session: from?.session ?? null,
+      turn: Number.isInteger(item?.turn) ? item.turn : null,
+      at: from?.at ?? item?.at ?? null,
+    })
   }
-  return [...seen.values()]
+
+  // Prior entries first: they carry their own provenance in the page's markdown.
+  for (const item of prior ?? []) add(item)
+  for (const item of incoming ?? []) add(item, source)
+
+  // Group by subject. Two entries on one subject with different text is a
+  // disagreement; identical text is the same decision seen twice.
+  const byKey = new Map()
+  for (const entry of entries) {
+    if (!byKey.has(entry.key)) byKey.set(entry.key, [])
+    byKey.get(entry.key).push(entry)
+  }
+
+  const out = []
+  for (const group of byKey.values()) {
+    // Newest first, so the entry a reader should act on is at the top of the group.
+    group.sort((a, b) => (timestampOf(b) ?? 0) - (timestampOf(a) ?? 0))
+    const [lead, ...rest] = group
+    const distinct = rest.filter((e) => e.text !== lead.text)
+    if (distinct.length === 0) {
+      out.push(lead)
+      continue
+    }
+    // Keep both. `conflictsWith` names what disagrees so the page can say so.
+    out.push({ ...lead, conflictsWith: distinct.map((e) => e.text) })
+  }
+  return out
+}
+
+/** Milliseconds for an entry's time, whichever shape it arrived in. */
+function timestampOf(entry) {
+  const at = entry?.at
+  if (at === null || at === undefined) return null
+  const n = typeof at === 'number' ? at : Date.parse(String(at))
+  return Number.isFinite(n) ? n : null
+}
+
+/** Render one decision with the provenance and any disagreement it carries. */
+function renderDecision(entry) {
+  const bits = []
+  if (Number.isInteger(entry.turn)) bits.push(`第 ${entry.turn + 1} 轮`)
+  if (entry.session) bits.push(`\`${String(entry.session).slice(0, 8)}\``)
+  if (entry.at !== null && entry.at !== undefined) {
+    const d = new Date(entry.at)
+    if (!Number.isNaN(d.getTime())) bits.push(d.toISOString().slice(0, 10))
+  }
+  const claim = `${entry.text}${bits.length ? `（${bits.join(' · ')}）` : ''}`
+  if (!entry.conflictsWith?.length) return `- ${claim}`
+  // The disagreement is rendered as its own indented line rather than folded into the
+  // sentence: a reader skimming bullets must still see that this one is contested.
+  const lines = [`- ${claim}`, `  ⚠ 与后来的一条冲突：${entry.conflictsWith[0].slice(0, 120)}`]
+  for (const other of entry.conflictsWith.slice(1)) lines.push(`  ⚠ 另有冲突：${other.slice(0, 120)}`)
+  return lines.join('\n')
 }
 
 
@@ -340,7 +426,23 @@ function readSection(markdown, title) {
   for (let i = start + 1; i < lines.length; i += 1) {
     if (lines[i].startsWith('## ')) break
     const bullet = /^\s*[-*]\s+(.*)$/.exec(lines[i])
-    if (bullet) out.push(bullet[1].trim())
+    if (!bullet) continue
+    // The provenance is written into the line as `（第 N 轮 · <session> · <date>）`.
+    // It is parsed back out rather than re-derived: the page is the record, and a
+    // second source for "where did this come from" would let the two disagree.
+    const raw = bullet[1].trim()
+    const meta = /（([^）]*)）\s*$/.exec(raw)
+    const text = meta ? raw.slice(0, meta.index).trim() : raw
+    const parts = meta ? meta[1].split('·').map((x) => x.trim()) : []
+    const turnMatch = parts.map((x) => /^第\s*(\d+)\s*轮$/.exec(x)).find(Boolean)
+    const sessionMatch = parts.map((x) => /^`([^`]+)`$/.exec(x)).find(Boolean)
+    const dateMatch = parts.map((x) => /^\d{4}-\d{2}-\d{2}$/.exec(x)).find(Boolean)
+    out.push({
+      text,
+      turn: turnMatch ? Number(turnMatch[1]) - 1 : null,
+      session: sessionMatch ? sessionMatch[1] : null,
+      at: dateMatch ? Date.parse(dateMatch[0]) : null,
+    })
   }
   return out
 }
@@ -400,10 +502,13 @@ function extractDecisions(turns, limit = 10) {
         const key = decisionKey(item)
         // A revised decision contradicts an earlier one on the same subject.
         // The newer statement wins outright, rather than both being listed.
-        const clash = out.findIndex((existing) => decisionKey(existing) === key)
+        const clash = out.findIndex((existing) => decisionKey(existing.text) === key)
         if (clash !== -1) continue
         seen.add(item)
-        out.push(item)
+        // The turn and time travel with the text, because a claim without them
+        // cannot be checked. `#216 said this` is verifiable; the sentence alone is
+        // something a reader has to take on trust.
+        out.push({ text: item, turn: i, at: turns[i]?.at ?? null })
         if (out.length >= limit) return out
       }
     }
@@ -432,7 +537,14 @@ function decisionKey(text) {
   )
   const tech = named ? named[1].replace(/[.-]/g, '') : null
 
-  if (field && tech) return `${field}|${tech}`
+  // The label alone identifies the subject.
+  //
+  // `数据库|sqlite` and `field:数据库` used to be different keys, because `sqlite` is
+  // in the technology list and `postgres` is not. The result: "数据库：用 SQLite" and
+  // "数据库：改用 Postgres" were filed as two unrelated decisions instead of one
+  // decision that changed - which is exactly the disagreement a memory layer has to
+  // surface. Adding every technology to the list would not fix it; the next one would
+  // be missing too.
   if (field) return `field:${field}`
   if (tech) return `tech:${tech}`
   return text.toLowerCase().slice(0, 24)

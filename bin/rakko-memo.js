@@ -708,12 +708,44 @@ async function digest(opts) {
       const entry = store.byKey.get(key)
       if (!entry) continue
 
-      // Already compressed and unchanged? Skip. This is what makes the command
-      // resumable: a second run costs nothing for the work the first one did.
+      // Already compressed and unchanged? Do not spend a model call - but do not skip
+      // the session either.
+      //
+      // Skipping it entirely was wrong in a way that took a measurement to see: the
+      // big sessions on this machine were compressed during earlier experiments, so a
+      // run reported `skipped 33` and then built a project page from the handful of
+      // one-turn sessions that were left. The page for a 49-session codebase described
+      // three greetings.
+      //
+      // The cached compression is exactly what the page needs, so it is reused. The
+      // model is skipped; the session is not.
       const stat = archiveFingerprint(config, session)
       const cached = readCompressed(config, session, stat, session.updatedAt ?? null)
       if (cached) {
         skipped += 1
+        try {
+          const turns = store.turnsFor(key, { maxTurns }) || []
+          const packet = await buildPacket({
+            session,
+            turns,
+            config,
+            summarizer: null,
+            target: 'digest',
+            sessions: store.sessions,
+            turnCounts: new Map(),
+          })
+          writeWiki({
+            session,
+            turns,
+            summary: flattenOverview(cached),
+            packet,
+            config,
+            compression: { ...cached, compressedAt: cached.compressedAt ?? null },
+          })
+        } catch (err) {
+          failed += 1
+          console.log(`  ${key}  cached, page failed: ${err.message}`)
+        }
         continue
       }
 
