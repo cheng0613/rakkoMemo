@@ -114,11 +114,23 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // `rakko-agent` was titled `只说两个字：你好` because that session was written last.
   const incomingTitle = cleanRelatedTitle(session.title)
   const priorTitle = /^title:\s*(.+)$/m.exec(priorText)?.[1]?.trim()?.replace(/^"|"$/g, '') ?? null
-  const body_turns = (turns ?? []).length
-  const pageTitle =
-    body_turns >= (Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1]) || 0)
-      ? incomingTitle || priorTitle
-      : priorTitle || incomingTitle
+  // The session's REAL size, not the number of turns this call happened to read.
+  //
+  // `turns` is capped at `maxTurns` (400 by default), so a 13,135-turn session and a
+  // 400-turn one both arrive as 400. The page then could not tell them apart, the tie
+  // went to whichever wrote last, and `rakko-agent` - 48 sessions, 58,866 turns - was
+  // summarised by the smallest 400-turn session in the batch.
+  const body_turns = Number(session.turnCount) || (turns ?? []).length
+  const priorTurns = Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1]) || 0
+  // One rule for the title and the summary, decided here.
+  //
+  // They were separate and disagreed: the title used ">=", the summary ">", and
+  // `page_turns` was written from whichever branch ran. The result was a page whose
+  // `page_turns` said 13,135 while its title said `UI` - the fields described
+  // different sessions, and neither the reader nor the next write could tell which
+  // was current.
+  const ours = body_turns > priorTurns
+  const pageTitle = ours ? incomingTitle || priorTitle : priorTitle || incomingTitle
   if (pageTitle) body.push(`title: ${JSON.stringify(pageTitle)}`)
   // The size of the session the page's title and summary came from - NOT the session
   // writing this version.
@@ -127,9 +139,7 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // session wrote `page_turns: 1` while keeping the 400-turn title, so the next write
   // compared against 1 and any session would win. The field has to describe the
   // description, not the writer.
-  const describedBy =
-    body_turns >= (Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1]) || 0) ? body_turns : Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1])
-  body.push(`page_turns: ${describedBy}`)
+  body.push(`page_turns: ${ours ? body_turns : priorTurns}`)
   body.push('---', '')
 
   body.push(`# ${pageTitle || path.basename(session.cwd || 'unknown')}`, '')
@@ -162,8 +172,22 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   //
   // So a shorter summary does not replace a longer one. It describes less of the same
   // project, and there is no reading of "newer" that makes it the better description.
+  // The summary comes from the largest session the page has seen, full stop.
+  //
+  // Length was the previous rule and it is not the same thing: a one-turn session
+  // whose model output was a paragraph about that single instruction can be longer
+  // than the compressed overview of a 400-turn one that landed as `parts`. Measured
+  // on `rakko-agent`, that is exactly what happened - the page for 48 sessions was
+  // summarised as "用户只发来一条指令：只回复两个字：你好".
+  //
+  // Turn count is the honest measure of "which session has more to say about this
+  // project". It is not perfect - a long session can be off-topic too - but it cannot
+  // be beaten by a greeting.
   const incoming = summary ? String(summary).trim() : ''
-  const kept = pickSummary(priorSummary, incoming)
+  // Same rule as the title, from the same decision. Equality keeps what is there: a
+  // page that has been read should not change because an equal-sized session was
+  // digested again.
+  const kept = ours ? incoming || priorSummary : priorSummary || incoming
   if (kept) {
     body.push('## 摘要', '', kept, '')
   } else {

@@ -71,15 +71,41 @@ test('the number of merged sessions is recorded', () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('the summary is replaced, not accumulated', () => {
-  // A summary describes the latest state. Keeping old ones would leave the
-  // reader unsure which is current.
+test('a bigger session replaces the summary, and a smaller one does not', () => {
+  // The rule changed, and the reason is worth recording. It used to be "the newest
+  // summary wins", which is right when a handoff is a deliberate act on one session.
+  // `digest` writes the same page dozens of times, so "newest" became "whichever was
+  // in the batch": rakko-agent's page for 48 sessions was summarised as
+  // "只回复两个字：你好" because that session ran last.
+  //
+  // Now the summary follows the LARGEST session - the one with the most to say about
+  // the project - and a smaller one cannot overwrite it.
   const { dir, config } = tmpConfig()
-  writeWiki({ session: session({ id: 'ses_1' }), turns: turns('## 决策\n- 一个决定的完整描述'), summary: '第一轮状态', config })
-  writeWiki({ session: session({ id: 'ses_2' }), turns: turns('## 决策\n- 另一个决定的描述'), summary: '第二轮状态', config })
-  const page = fs.readFileSync(projectFile(config), 'utf8')
-  assert.match(page, /第二轮状态/)
-  assert.ok(!/第一轮状态/.test(page), 'the stale summary must be gone')
+  writeWiki({
+    session: session({ id: 'ses_1', turnCount: 200 }),
+    turns: turns('## 决策\n- 一个决定的完整描述'),
+    summary: '大会话的状态',
+    config,
+  })
+  writeWiki({
+    session: session({ id: 'ses_2', turnCount: 2 }),
+    turns: turns('## 决策\n- 另一个决定的描述'),
+    summary: '小会话的状态',
+    config,
+  })
+  let page = fs.readFileSync(projectFile(config), 'utf8')
+  assert.match(page, /大会话的状态/)
+  assert.ok(!/小会话的状态/.test(page), 'a smaller session must not speak for the project')
+
+  // And a genuinely larger one does replace it.
+  writeWiki({
+    session: session({ id: 'ses_3', turnCount: 500 }),
+    turns: turns('## 决策\n- 第三个决定的描述'),
+    summary: '最大的会话',
+    config,
+  })
+  page = fs.readFileSync(projectFile(config), 'utf8')
+  assert.match(page, /最大的会话/)
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

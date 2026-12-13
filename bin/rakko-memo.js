@@ -723,6 +723,13 @@ async function digest(opts) {
       const cached = readCompressed(config, session, stat, session.updatedAt ?? null)
       if (cached) {
         skipped += 1
+        // Counted against the budget like any other session.
+        //
+        // Without this, `--limit 1` wrote all 48 sessions and the page was described
+        // by whichever was written last - the smallest. The budget was being spent
+        // only by sessions that needed a model call, which meant a run with a limit of
+        // one did forty-eight sessions' worth of page writes.
+        done += 1
         try {
           const turns = store.turnsFor(key, { maxTurns }) || []
           const packet = await buildPacket({
@@ -815,11 +822,29 @@ async function digest(opts) {
   }
 }
 
-/** The overview if there is one, else the part summaries joined. */
+/**
+ * The overview if there is one, else the part summaries joined.
+ *
+ * Withheld when the parts are not a summary at all. 43 of the 70 compression caches
+ * on this machine have an empty overview, and their single part is the model
+ * answering an empty transcript:
+ *
+ *   I don't have a conversation to compress yet — this is the first message in the
+ *   session, so there's no prior transcript to summarize.
+ *
+ * That text was longer than the real summary for the project, so length-based
+ * selection picked it and the rakko-agent page was summarised as a refusal.
+ */
 function flattenOverview(compression) {
   if (compression?.overview) return compression.overview
   const parts = (compression?.parts ?? []).map((p) => p.text).filter(Boolean)
-  return parts.length > 0 ? parts.join('\n') : null
+  if (parts.length === 0) return null
+  const joined = parts.join('\n')
+  // A model saying it has nothing to summarise is not a summary.
+  if (/no (?:prior )?transcript to summar|nothing to summarise|我没有.*(?:对话|内容).*(?:压缩|总结)|没有可压缩/i.test(joined)) {
+    return null
+  }
+  return joined
 }
 
 /** A session's project key, resolved the same way `groupByProject` does. */
