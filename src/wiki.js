@@ -301,10 +301,24 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // reader has no way to know the other sessions exist.
   if (sessionPages.length) {
     body.push('## 会话页', '')
-    body.push('每个会话的压缩详情（总览 + 分段摘要，每段标注原始轮次）单独成页：', '')
-    for (const page of sessionPages) {
+    // Bounded, because 47 links is a second page of contents for a page that is
+    // already long. The rest are named by count so nothing looks missing.
+    const shownPages = sessionPages.slice(0, 12)
+    body.push(
+      `每个会话的压缩详情（总览 + 分段摘要，每段标注原始轮次）单独成页。` +
+        `共 ${sessionPages.length} 个，下面按轮数列出前 ${shownPages.length} 个：`,
+      '',
+    )
+    for (const page of shownPages) {
       const label = page.title ? `${page.key} — ${String(page.title).replace(/\s+/g, ' ').trim()}` : page.key
-      body.push(`- [${label}](pages/${page.file})`)
+      body.push(`- [${label}](pages/${page.file}) · ${page.turns} 轮`)
+    }
+    if (sessionPages.length > shownPages.length) {
+      // No path here: `renderProjectPage` does not know the config, and a wrong path
+      // would send a reader somewhere that does not exist. The count is the useful part
+      // - it says the list above is incomplete, which is the thing a reader must not be
+      // misled about.
+      body.push(`- 其余 ${sessionPages.length - shownPages.length} 个会话页没有列出（每个会话一个文件，按会话号命名）`)
     }
     body.push('')
   }
@@ -1056,11 +1070,18 @@ function listSessionPagesForProject(config, cwd, session) {
       file: entry,
       key: `${harness ?? '?'}:${id ?? '?'}`,
       title,
+      // How big the session was. A list of 47 links with nothing but titles is not a
+      // list a reader can choose from: on `rakko-agent`, the titles include
+      // `只说两个字：你好` and `ww` beside sessions that ran 13,135 turns.
+      turns: Number(/^turns:\s*(\d+)$/m.exec(text)?.[1]) || 0,
       // The session being written now sorts first: this page is about it.
       current: harness === session.harness && id === session.id,
     })
   }
-  out.sort((a, b) => Number(b.current) - Number(a.current))
+  // Largest first, and the current one ahead of that. Size is the only thing here
+  // that corresponds to "which of these is worth reading", because titles are often
+  // the user's first sentence and say nothing about what the session turned out to be.
+  out.sort((a, b) => Number(b.current) - Number(a.current) || b.turns - a.turns)
   return out
 }
 
