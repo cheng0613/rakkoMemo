@@ -415,6 +415,14 @@ export class Store {
         ok: Boolean(probe.ok),
         error: probe.error || null,
         sessions: probe.sessions ?? 0,
+        // A manifest that is structurally wrong is reported even when it happens to
+        // return sessions - `idPath` mistyped produced session ids that were file
+        // paths, and nothing said so.
+        problems: manifest.problems ?? [],
+        // A manifest with problems is not "ok" for the purpose of reading data. It
+        // may still be probed, but a caller deciding whether to trust this source
+        // needs to know the difference between "no sessions" and "cannot read".
+        readable: Boolean(probe.ok) && (manifest.problems ?? []).length === 0,
       }
     })
   }

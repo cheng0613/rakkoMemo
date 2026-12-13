@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { resolveGlob } from './glob.js'
+import { checkManifest } from './manifest-check.js'
 import {
   makePart,
   normalizeRole,
@@ -33,6 +34,14 @@ export function loadManifest(file) {
     throw new Error(`${file}: unsupported storage type ${manifest.storage.type}`)
   }
   manifest.file = file
+  // Problems are attached rather than thrown.
+  //
+  // A manifest that cannot read sessions is worth complaining about loudly, but it is
+  // not worth taking the tool down: this machine has five sources, and losing the one
+  // with a typo should not cost the other four. The problems travel with the manifest
+  // so `harnessStatus` can report them, and `readSessions` can refuse to answer
+  // "zero sessions" for a source it never managed to read.
+  manifest.problems = checkManifest(manifest)
   return manifest
 }
 
@@ -72,8 +81,11 @@ export function probeManifest(manifest, env = process.env) {
   }
   if (files.length === 0) return { ...base, error: 'storage not found' }
   try {
-    const sessions = readSessions(manifest, { env })
-    return { ...base, ok: true, sessions: sessions.length }
+    // Probed anyway: a source that is broken should be listed as broken, not hidden.
+    // `readSessions` refuses, so the refusal is bypassed here and the result is
+    // marked not-ok below.
+    const sessions = readSessions(manifest, { env, __allowProblems: true })
+    return { ...base, ok: (manifest.problems ?? []).length === 0, sessions: sessions.length }
   } catch (err) {
     return { ...base, error: err.message }
   }
@@ -127,7 +139,19 @@ export function clearScanCache() {
 }
 
 /** Read every session a manifest knows about. */
-export function readSessions(manifest, { env = process.env, limit = 200, cache = true } = {}) {
+export function readSessions(manifest, { env = process.env, limit = 200, cache = true, __allowProblems = false } = {}) {
+  // A manifest with structural problems is refused rather than run.
+  //
+  // Running it produces an answer that looks real and is not: a mistyped `map.id` gave
+  // zero sessions, and a mistyped `idPath` gave session ids that were file paths.
+  // Neither is distinguishable from a working source by looking at the output, so the
+  // output stops being produced until the manifest is fixed.
+  //
+  // `probeManifest` is the caller that wants to report a broken source, so it asks for
+  // the rows anyway by clearing `problems` on a copy - see `probeManifest`.
+  if ((manifest.problems ?? []).length > 0 && !__allowProblems) {
+    throw new Error(`${manifest.id}: manifest has problems: ${manifest.problems.join('; ')}`)
+  }
   const files = resolveStorage(manifest, env)
   if (files.length === 0) return []
   const reader =

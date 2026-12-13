@@ -177,8 +177,12 @@ function serve() {
   server.listen(port, host, () => {
     console.log(`sessionbus  http://${host}:${port}`)
     for (const harness of store.harnessStatus()) {
-      const mark = harness.ok ? 'OK  ' : 'MISS'
+      // A manifest with problems is its own mark. `MISS` means "not installed", which
+      // is a fact about the machine; a broken manifest is a fact about this repository,
+      // and telling them apart is the whole reason the check exists.
+      const mark = harness.problems?.length ? 'BAD ' : harness.ok ? 'OK  ' : 'MISS'
       console.log(`  ${mark} ${harness.id.padEnd(10)} ${harness.ok ? `${harness.sessions} sessions` : harness.error}`)
+      for (const problem of harness.problems ?? []) console.log(`           ${problem}`)
     }
     if (!configLoaded) {
       console.log('\n  no relay.config.json: handoffs will use the deterministic fallback (no LLM summary)')

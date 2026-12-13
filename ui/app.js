@@ -2738,12 +2738,28 @@ function renderSettings(data) {
   // the one thing a settings screen must not hide.
   const sources = section('会话来源', '这里只是读它们的存储，从不写入。')
   for (const h of data.harnesses) {
+    // A manifest with problems is not "connected", even when it happens to return
+    // sessions. Mistyping `map.id` produced zero sessions and mistyping `idPath`
+    // produced ids that were file paths - neither looked like a broken manifest until
+    // the manifest was checked.
+    const broken = (h.problems ?? []).length > 0
     row(sources, {
       name: h.name || h.id,
-      detail: h.ok ? `${h.sessions} 个会话 · ${h.storage}` : h.error || '读不到',
-      status: h.ok ? '已连接' : '不可读',
-      tone: h.ok ? 'ok' : 'warn',
+      detail: broken
+        ? h.problems[0]
+        : h.ok
+          ? `${h.sessions} 个会话 · ${h.storage}`
+          : h.error || '读不到',
+      status: broken ? 'manifest 有问题' : h.ok ? '已连接' : '不可读',
+      tone: broken || !h.ok ? 'warn' : 'ok',
     })
+    // Every problem, not just the first: a manifest with two mistakes should say so
+    // in one visit rather than two.
+    for (const problem of (h.problems ?? []).slice(1)) {
+      const more = div('set-note warn')
+      more.textContent = problem
+      sources.append(more)
+    }
   }
 
   // Listening clients. An agent that is running but has no manifest is the one thing
