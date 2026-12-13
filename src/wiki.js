@@ -89,8 +89,18 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // `previous` may be a plain string (a direct call with an existing page) or
   // the {text, adoptedFrom} record returned by readPreviousPage.
   const priorText = (typeof previous === 'string' ? previous : previous?.text) ?? ''
-  const priorDecisions = readSection(priorText, '已定决策')
   const priorSummary = readProseSection(priorText, '摘要')
+  // Decisions live in two places on a page, and only one of them was being read.
+  //
+  // The page's own `## 已定决策` section holds the bullets this function wrote. The
+  // summary, which is a model's overview, brings its own `###### 已定决策` list - demoted
+  // heading, but a decision list all the same. It was left in the prose and never became
+  // a decision, so nothing checked it.
+  //
+  // Measured on `loop`: the section held 12 bullets with no concrete values; the
+  // summary's list held the `--accent-text` colours that an agent later quoted back as
+  // current. The page carried the claim, the rule that flags such claims never saw it.
+  const priorDecisions = readDecisionBullets(priorText)
 
   body.push('---')
   body.push(`project: ${session.cwd || 'unknown'}`)
@@ -178,7 +188,24 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // A wiki page outlives the session that wrote it. Without this marker, a
   // stale page is indistinguishable from a current one and every new agent is
   // misled by it.
-  body.push('> 本页由 rakko-memo 从会话自动生成。内容可能已过期，动手前请核对代码现状。', '')
+  // What this page is, said in the terms a reader will act on.
+  //
+  // "内容可能已过期，动手前请核对代码现状" was true and too weak: an agent answered a
+  // question about the `--accent-text` token from this page with `#2f5bbd`, because that
+  // is what a session decided to use - and the code holds `#1d5fb0`. The page recorded
+  // a plan; the question was about a fact.
+  //
+  // So the warning says which questions this page answers. It is a map of decisions and
+  // their reasoning, not a mirror of the code. Anything with a concrete value - a colour,
+  // a version, a path - is what it was WHEN THE SESSION RAN, which may be a proposal.
+  body.push(
+    '> 本页记的是**会话里讨论过、定过的**，不是代码现状。',
+    '> 适合回答：这个项目在做什么、当时为什么这么定、卡在哪。',
+    '> 不适合直接回答：某个值现在是多少（颜色、版本号、路径）——这类一律以代码为准，',
+    '> 因为这里记的可能是"打算改成"，而代码里未必改了。',
+    '> 每条决策标了原始轮次，可用 relay_archive 核对原话。',
+    '',
+  )
   if (priorText) {
     body.push(
       `> 摘要与未完成以最近的会话为准；「已定决策」跨会话累积，本页共合并 ${countSessions(priorText, session.id)} 个会话。`,
@@ -492,6 +519,28 @@ function timestampOf(entry) {
   return Number.isFinite(n) ? n : null
 }
 
+/**
+ * Does this decision name a value that can drift from the code?
+ *
+ * A colour, a version, a file path, a line count - finite things that a session can
+ * propose and the code can ignore. "抽契约不抽代码" is a decision that stays true; "emoji
+ * 色改成 #536dfe" is only true if someone changed it.
+ *
+ * Measured on `loop`: five decisions carry a hex colour, and the `--accent-text` one
+ * says 亮 `#2f5bbd` / 暗 `#5b8cff` while the code has `#1d5fb0` / `#9cc4fa`. An agent read
+ * the page and answered `#2f5bbd`, which is what somebody decided, not what is there.
+ */
+const CONCRETE_VALUE = [
+  /#[0-9a-f]{3,8}\b/i,
+  /\bv?\d+\.\d+(?:\.\d+)?\b/,
+  /[A-Za-z]:\\|[A-Za-z]:\//,
+  /\b\d[\d,]*\s*(?:处|条|轮|行|个|次)\b/,
+]
+
+function namesConcreteValue(text) {
+  return CONCRETE_VALUE.some((re) => re.test(String(text ?? '')))
+}
+
 /** Render one decision with the provenance and any disagreement it carries. */
 function renderDecision(entry) {
   const bits = []
@@ -501,6 +550,11 @@ function renderDecision(entry) {
     const d = new Date(entry.at)
     if (!Number.isNaN(d.getTime())) bits.push(d.toISOString().slice(0, 10))
   }
+  // A concrete value is marked as recorded, not as current. The distinction is the one
+  // that produced a wrong answer: a reader has no way to tell "the session decided this"
+  // from "the code does this" unless the page says which.
+  const recorded = namesConcreteValue(entry.text) ? '记录值，非代码现状' : ''
+  if (recorded) bits.push(recorded)
   const claim = `${entry.text}${bits.length ? `（${bits.join(' · ')}）` : ''}`
   if (!entry.conflictsWith?.length) return `- ${claim}`
   // The disagreement is rendered as its own indented line rather than folded into the
@@ -678,6 +732,58 @@ function readProseSection(markdown, title) {
 }
 
 /** Pull the bullets of one `## title` section out of an existing page. */
+/**
+ * Every decision bullet on a page, wherever it sits.
+ *
+ * Two sources, deliberately in this order: the page's own section first, then the
+ * summary's embedded list. Both are read by heading text rather than by level - the
+ * summary's copy is a demoted heading and would otherwise be invisible to a rule about
+ * decisions.
+ */
+function readDecisionBullets(markdown) {
+  const own = readSection(markdown, '已定决策')
+  const inSummary = readSectionAtAnyLevel(markdown, '已定决策').filter(
+    (d) => !own.some((o) => o.text === d.text),
+  )
+  return [...own, ...inSummary]
+}
+
+/** Like readSection, but a heading of any level counts. */
+function readSectionAtAnyLevel(markdown, title) {
+  const lines = String(markdown ?? '').split('\n')
+  const headings = []
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^(#{2,6})\s+(.*)$/.exec(lines[i].trim())
+    if (m) headings.push({ level: m[1].length, title: m[2].trim(), line: i })
+  }
+  const start = headings.findIndex((h) => h.title === title)
+  if (start === -1) return []
+  const { level, line } = headings[start]
+  const out = []
+  for (let i = line + 1; i < lines.length; i += 1) {
+    const m = /^(#{2,6})\s+/.exec(lines[i].trim())
+    if (m && m[1].length <= level) break
+    const bullet = /^\s*[-*]\s+(.*)$/.exec(lines[i])
+    if (!bullet) continue
+    const raw = bullet[1].trim()
+    // Strip a trailing provenance parenthetical only when it looks like one - a decision
+    // may legitimately end in a note, and dropping it loses the claim.
+    const meta = /（([^）]*(?:第\s*\d+\s*轮|\d{4}-\d{2}-\d{2})[^）]*)）\s*$/.exec(raw)
+    const text = meta ? raw.slice(0, meta.index).trim() : raw
+    const parts = meta ? meta[1].split('·').map((x) => x.trim()) : []
+    const turnMatch = parts.map((x) => /^第\s*(\d+)\s*轮$/.exec(x)).find(Boolean)
+    const sessionMatch = parts.map((x) => /^`([^`]+)`$/.exec(x)).find(Boolean)
+    const dateMatch = parts.map((x) => /^\d{4}-\d{2}-\d{2}$/.exec(x)).find(Boolean)
+    out.push({
+      text,
+      turn: turnMatch ? Number(turnMatch[1]) - 1 : null,
+      session: sessionMatch ? sessionMatch[1] : null,
+      at: dateMatch ? Date.parse(dateMatch[0]) : null,
+    })
+  }
+  return out
+}
+
 function readSection(markdown, title) {
   const lines = String(markdown ?? '').split('\n')
   const start = lines.findIndex((line) => line.trim() === `## ${title}`)
@@ -1184,7 +1290,11 @@ export function writeIndex(root) {
   body.push('---', '')
   body.push('# rakko-memo wiki', '')
   body.push('跨会话、跨 Agent Harness 的项目索引。先读本页，再按需读取具体项目页。', '')
-  body.push('> 内容由会话自动生成并已脱敏，但可能过期。动手前请核对代码现状。', '')
+  body.push(
+    '> 各项目页记的是会话里讨论过、定过的，不是代码现状。',
+    '> 问"这个项目在做什么"看这里；问"某个值现在是多少"要读代码。',
+    '',
+  )
 
   if (!entries.length) {
     body.push('（暂无项目页）', '')

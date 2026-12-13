@@ -138,8 +138,29 @@ export function planInstall(file, entry, { name = SERVER_NAME } = {}) {
     }
   }
 
+
+/**
+ * Is this the OpenCode shape?
+ *
+ * Its servers live at a top-level `mcp` whose entries need `type` and `enabled`; the
+ * other agents use `mcpServers` with a bare command object. Detected from the key path
+ * the file already uses rather than from the agent's name, so a config moved elsewhere
+ * still gets the right envelope.
+ */
+function keyPathIsOpencode(found) {
+  return found?.keyPath?.length === 1 && found.keyPath[0] === 'mcp'
+}
+
   const existing = found.servers[name]
-  const desired = entry
+  // OpenCode validates its config against a schema that requires `type` and `enabled`
+  // on every MCP server. Writing only `command/args/env` produces a file that fails to
+  // load with "Missing key mcp.<name>.enabled" - the agent refuses to start, and the
+  // message names the server this tool added.
+  //
+  // Measured: `opencode models` failed outright after an install, with the config in
+  // exactly the shape this function used to produce.
+  const desired =
+    keyPathIsOpencode(found) ? { type: 'local', enabled: true, ...entry } : entry
   if (existing && sameEntry(existing, desired)) {
     return { file, action: 'unchanged', reason: 'already installed' }
   }

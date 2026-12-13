@@ -191,7 +191,12 @@ test('a page keeps the staleness warning even after merging', () => {
   const { dir, config } = tmpConfig()
   writeWiki({ session: session({ id: 'ses_1' }), turns: turns('## 决策\n- 一个决定'), config })
   writeWiki({ session: session({ id: 'ses_2' }), turns: turns('## 决策\n- 另一个决定'), config })
-  assert.match(fs.readFileSync(projectFile(config), 'utf8'), /可能已过期/)
+  // The wording changed when a wrong answer was traced to it: the page now says which
+  // questions it answers rather than that it is old. It must survive a merge too - a
+  // second session appends to a page and could drop the warning.
+  const page = fs.readFileSync(projectFile(config), 'utf8')
+  assert.match(page, /不是代码现状/)
+  assert.match(page, /以代码为准/)
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

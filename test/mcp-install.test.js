@@ -57,6 +57,37 @@ test('an opencode-style config gets it under mcp, not mcpServers', () => {
   assert.equal(plan.parsed.mcpServers, undefined, 'must not invent the claude shape here')
 })
 
+test('an opencode entry carries the type and enabled keys its schema requires', () => {
+  // OpenCode validates its config and refuses to start on a server without these.
+  // Measured: after an install, `opencode models` died with
+  //   Configuration is invalid at ~/.config/opencode/opencode.json
+  //   Missing key mcp.rakko-memo.enabled
+  // The file was syntactically valid and semantically unusable - the agent was broken
+  // by installing the tool, which is worse than not installing it.
+  const home = tempHome()
+  const file = path.join(home, 'opencode.json')
+  writeJson(file, { $schema: 'https://opencode.ai/config.json', provider: {}, mcp: {} })
+
+  const plan = planInstall(file, entry)
+  const written = plan.parsed.mcp['rakko-memo']
+  assert.equal(written.type, 'local', 'opencode needs a transport type')
+  assert.equal(written.enabled, true, 'opencode needs an explicit enable')
+  assert.equal(written.command, entry.command, 'the command is untouched')
+})
+
+test('the claude shape does not get opencode-only keys', () => {
+  // `type: local` in a `mcpServers` entry is an unknown field at best.
+  const home = tempHome()
+  const file = path.join(home, 'claude.json')
+  writeJson(file, { mcpServers: {} })
+
+  const plan = planInstall(file, entry)
+  const written = plan.parsed.mcpServers['rakko-memo']
+  assert.equal(written.type, undefined)
+  assert.equal(written.enabled, undefined)
+  assert.equal(written.command, entry.command)
+})
+
 test('a nested mcp.servers table is written back where it was found', () => {
   const home = tempHome()
   const file = path.join(home, 'nested.json')

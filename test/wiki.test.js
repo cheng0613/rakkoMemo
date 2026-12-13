@@ -109,7 +109,58 @@ test('a page states that it may be stale', () => {
     packet: null,
     config,
   })
-  assert.match(fs.readFileSync(result.projectFile, 'utf8'), /可能已过期/)
+  // The wording changed after a wrong answer was traced to it. "内容可能已过期" is a
+  // general apology; a reader cannot act on it. What the page now says is which
+  // questions it answers - it records decisions and reasoning, not current values.
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  assert.match(page, /不是代码现状/)
+  assert.match(page, /以代码为准/)
+})
+
+test('a decision naming a concrete value is marked as recorded, not current', () => {
+  // An agent answered "the --accent-text token is #2f5bbd" from a page that said so -
+  // because a session proposed it. The code holds #1d5fb0. The page had no way to say
+  // which of those it meant.
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's5', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [
+      turn('user', [{ kind: 'user', text: '配色' }]),
+      turn('assistant', [
+        {
+          kind: 'assistant',
+          text: '## 决策\n- 新增 `--accent-text` 令牌（亮 `#2f5bbd` / 暗 `#5b8cff`），94 处批量替换。\n',
+        },
+      ]),
+    ],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  const line = page.split('\n').find((l) => l.includes('accent-text') && l.startsWith('- '))
+  assert.ok(line, 'the decision must be on the page')
+  assert.match(line, /记录值，非代码现状/)
+})
+
+test('a decision with no concrete value is not marked, because it cannot drift', () => {
+  // "抽契约不抽代码" stays true whether or not anyone implemented it. Marking it would
+  // make the warning noise, and a warning on every line is read on no line.
+  const { dir, config } = tempWiki()
+  const result = writeWiki({
+    session: { id: 's6', harness: 'opencode', cwd: path.join(dir, 'p'), title: 'T' },
+    turns: [
+      turn('user', [{ kind: 'user', text: '方向' }]),
+      turn('assistant', [{ kind: 'assistant', text: '## 决策\n- 抽契约不抽代码\n' }]),
+    ],
+    summary: null,
+    packet: null,
+    config,
+  })
+  const page = fs.readFileSync(result.projectFile, 'utf8')
+  const line = page.split('\n').find((l) => l.includes('抽契约不抽代码') && l.startsWith('- '))
+  assert.ok(line, 'the decision must be on the page')
+  assert.ok(!line.includes('记录值'), 'a durable decision carries no value warning')
 })
 
 test('decisions come from plan structure, not from scratchpad narration', () => {
