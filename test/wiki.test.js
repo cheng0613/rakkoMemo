@@ -313,7 +313,25 @@ test('a title carrying the truncation tail is cleaned in the page and its links'
     previous: null,
   })
   assert.ok(!page.includes('(+8760 chars)'), 'the tail must not reach the page')
+  // The H1 is the project now, not the session's first line. A session title describes a
+  // task; a project page is about a project. `C:/proj` names it, and the noisy title
+  // appears nowhere - which is the point this test was written to protect.
+  assert.match(page, /^# proj$/m)
+  assert.ok(!page.includes('A very long first line'), 'a session title is not a project name')
+})
+
+test('a session with no cwd still gets its title, because there is nothing better', () => {
+  // The rule is "the project directory names the page". With no directory there is no
+  // name to use, and a cleaned session title is better than a blank H1.
+  const page = renderProjectPage({
+    session: { harness: 'pi', id: 's2', title: 'A very long first line that was cut… (+8760 chars)', cwd: null },
+    turns: [turn('user', [{ kind: 'user', text: 'hello' }])],
+    summary: null,
+    packet: null,
+    previous: null,
+  })
   assert.match(page, /^# A very long first line that was cut$/m)
+  assert.ok(!page.includes('(+8760 chars)'))
 })
 
 // A project page lists the other sessions in the same project. For sessions with no

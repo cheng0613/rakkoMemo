@@ -33,7 +33,7 @@ import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
 import { projectKey } from './project.js'
 import { cleanRelatedTitle } from './packet.js'
 import { writeSessionPage, sessionPageDir, demoteHeadings } from './session-page.js'
-import { isAddressPath } from './projects.js'
+import { isAddressPath, projectName } from './projects.js'
 
 /**
  * A filesystem-safe, stable slug for a project directory.
@@ -121,6 +121,10 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // went to whichever wrote last, and `rakko-agent` - 48 sessions, 58,866 turns - was
   // summarised by the smallest 400-turn session in the batch.
   const body_turns = Number(session.turnCount) || (turns ?? []).length
+  // Declared here, not in the summary section, because the title is decided above and
+  // both need it. Using it before its `const` was a temporal-dead-zone error that made
+  // seventeen of seventeen pages fail - caught by running, not by a test.
+  const incoming = summary ? String(summary).trim() : ''
   const priorTurns = Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1]) || 0
   // One rule for the title and the summary, decided here.
   //
@@ -130,7 +134,24 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // different sessions, and neither the reader nor the next write could tell which
   // was current.
   const ours = body_turns > priorTurns
-  const pageTitle = ours ? incomingTitle || priorTitle : priorTitle || incomingTitle
+  // The project's name is its directory name.
+  //
+  // Two attempts before this one, both wrong in the same way - they described a session
+  // rather than a project:
+  //
+  //   a session's title          `UI`, `添加配置提交成功需添加toast提示`, a dialogue UUID
+  //   the summary's first sentence  `让 Cindy（代号 Rakko）Electron 桌面客户端连接自建的本…`
+  //
+  // A summary opens with what the session was about, which is a task. The project is the
+  // directory the work happened in, and `projectName` already returns it for the session
+  // list - `rakko-agent`, `css-pilot-course-review`, `loop`. That is what a reader
+  // recognises, and it is what INDEX.md has to be scannable by.
+  //
+  // A session title is kept only when there is no cwd at all, where there is nothing
+  // better to offer.
+  const fromPath = session.cwd && !isAddressPath(session.cwd) ? projectName(projectKey(session.cwd)) : null
+  const sessionTitle = ours ? incomingTitle || priorTitle : priorTitle || incomingTitle
+  const pageTitle = fromPath || sessionTitle
   if (pageTitle) body.push(`title: ${JSON.stringify(pageTitle)}`)
   // The size of the session the page's title and summary came from - NOT the session
   // writing this version.
@@ -193,7 +214,6 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // Turn count is the honest measure of "which session has more to say about this
   // project". It is not perfect - a long session can be off-topic too - but it cannot
   // be beaten by a greeting.
-  const incoming = summary ? String(summary).trim() : ''
   // Same rule as the title, from the same decision. Equality keeps what is there: a
   // page that has been read should not change because an equal-sized session was
   // digested again.
@@ -490,6 +510,33 @@ function renderDecision(entry) {
   return lines.join('\n')
 }
 
+
+
+/**
+ * A one-line project name taken from the summary's opening sentence.
+ *
+ * The summary is markdown with its own headings; the useful part is the sentence after
+ * the first "目标"/"Goal" heading, or the first real sentence when there is no heading.
+ * Kept short: this is a table cell in INDEX.md and an H1 on the page, not a description.
+ */
+function projectNameFromSummary(summary) {
+  const text = String(summary ?? '')
+  if (!text.trim()) return null
+  // Drop heading lines, then take the first substantial sentence.
+  const body = text
+    .split('\n')
+    .filter((line) => !/^\s*#{1,6}\s/.test(line))
+    .join('\n')
+  const sentences = body
+    .replace(/\s+/g, ' ')
+    .split(/[。.!?！？]\s*/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+  const first = sentences.find((x) => x.length >= 8)
+  if (!first) return null
+  // A name, not a paragraph: the INDEX table has one column and the page has one line.
+  return first.length > 42 ? `${first.slice(0, 42)}…` : first
+}
 
 /**
  * Which summary a project page should carry.

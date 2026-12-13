@@ -81,7 +81,12 @@ export function projectName(key) {
   // real collection on the machine.
   if (!key || key === 'unknown') return '未归属项目的会话'
   const parts = String(key).split(/[\\/]+/).filter(Boolean)
-  return parts[parts.length - 1] || key
+  const last = parts[parts.length - 1] || key
+  // Cindy names a project directory `<project>-<uuid>`. The project name is the part a
+  // person recognises and the UUID is disambiguation, so the head is kept and the tail
+  // dropped - the same rule `fallbackTitle` follows for a session with no title.
+  const named = /^(.+?)[-_.][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.exec(last)
+  return named ? named[1] : last
 }
 
 /**
