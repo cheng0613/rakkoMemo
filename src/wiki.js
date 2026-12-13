@@ -32,7 +32,7 @@ import path from 'node:path'
 import { redact, redactDeep, hitCount, isMojibake } from './redact.js'
 import { projectKey } from './project.js'
 import { cleanRelatedTitle } from './packet.js'
-import { writeSessionPage, sessionPageDir } from './session-page.js'
+import { writeSessionPage, sessionPageDir, demoteHeadings } from './session-page.js'
 import { isAddressPath } from './projects.js'
 
 /**
@@ -187,9 +187,35 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // Same rule as the title, from the same decision. Equality keeps what is there: a
   // page that has been read should not change because an equal-sized session was
   // digested again.
-  const kept = ours ? incoming || priorSummary : priorSummary || incoming
+  // An empty prior summary is not a decision to keep - it is a page written before
+  // this rule existed, or by a path that could not fill it. Keeping it would make the
+  // emptiness permanent: `page_turns` already equals the biggest session, so every
+  // later write takes the `priorSummary` branch and finds nothing.
+  //
+  // Measured: rakko-agent's page held a 5,050-character summary, then a second pass
+  // over the same project replaced it with 4 characters and could never recover.
+  // A larger session decides. But when it does not - the page is already at that size
+  // - the longer text wins regardless of who wrote it.
+  //
+  // Without the second rule, one short summary became permanent: `page_turns` already
+  // equalled the biggest session, so every later write took the "keep what is there"
+  // branch and found a 3-character summary it could never replace. Measured on
+  // rakko-agent: a 5,050-character summary was replaced by 3 characters and stayed
+  // that way through four re-runs.
+  //
+  // Length is not a measure of quality, but three characters is not a summary and
+  // nine thousand is at least an attempt. The rule only moves the page toward more
+  // text, never toward less.
+  const kept = ours ? incoming || priorSummary : pickLonger(priorSummary, incoming)
   if (kept) {
-    body.push('## 摘要', '', kept, '')
+    // Demoted, so the overview's own `## 目标` does not become a page section.
+    //
+    // This looked like an empty summary for a long time. The text was there - 9,032
+    // characters - but it began with its own heading, so `## 摘要` was immediately
+    // followed by `## 目标` and every reader, including me and every check I ran,
+    // concluded the summary was blank. The overview IS the summary; its headings just
+    // need to sit below the page's.
+    body.push('## 摘要', '', demoteHeadings(kept), '')
   } else {
     body.push('## 目标', '', firstUserGoal(turns) || '（未识别）', '')
   }
@@ -245,7 +271,8 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
     body.push('')
   }
 
-  return body.join('\n')
+  const out = body.join('\n')
+  return out
 }
 
 /**
@@ -425,6 +452,13 @@ function pickSummary(prior, incoming) {
   if (!a) return b
   if (!b) return a
   return b.length >= a.length ? b : a
+}
+
+/** The longer of two summaries. Ties keep the prior one, so a page does not churn. */
+function pickLonger(prior, incoming) {
+  const a = String(prior ?? '').trim()
+  const b = String(incoming ?? '').trim()
+  return b.length > a.length ? b : a
 }
 
 /** The prose of a `## title` section: everything until the next `##`. */

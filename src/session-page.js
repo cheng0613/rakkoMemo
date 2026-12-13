@@ -35,7 +35,7 @@ import { redact } from './redact.js'
  * pasted shell comment starting with `#` is content, not a heading. An opening
  * fence is tracked so the demotion stops until it closes.
  */
-function demoteHeadings(text) {
+export function demoteHeadings(text) {
   const source = String(text ?? '')
   const out = []
   let inFence = false
