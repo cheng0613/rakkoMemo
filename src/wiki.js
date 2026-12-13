@@ -634,6 +634,13 @@ export function writeWiki({ session, turns, summary, packet, config, compression
  * of the wiki does: a page deleted by hand must disappear from the list, and a
  * list that disagrees with the files is how a reader gets sent to nothing.
  */
+
+/** The grouping key for a path, matching `src/projects.js`. */
+function groupKeyOf(cwd) {
+  if (!cwd) return 'unknown'
+  return isAddressPath(cwd) ? 'unknown' : projectKey(cwd)
+}
+
 function listSessionPagesForProject(config, cwd, session) {
   const dir = sessionPageDir(config)
   let entries = []
@@ -642,7 +649,16 @@ function listSessionPagesForProject(config, cwd, session) {
   } catch {
     return []
   }
-  const wanted = cwd ? projectKey(cwd) : null
+  // Grouped the same way the session list groups: an address path is not a project,
+  // so every session under a dialogue UUID belongs to the one group that has no
+  // project.
+  //
+  // Before this, `projectKey(cwd)` was compared to `projectKey(stored)`, and for an
+  // address path both resolved to that session's own directory - so a page listing
+  // "this project's sessions" listed exactly one, every time. Measured: five sessions
+  // digested into the same group, and the project page reported `sessions_merged: 3`
+  // for a run that had written five.
+  const wanted = groupKeyOf(cwd)
   const out = []
   for (const entry of entries) {
     const file = path.join(dir, entry)
@@ -661,7 +677,7 @@ function listSessionPagesForProject(config, cwd, session) {
     const title = cleanRelatedTitle(/^title:\s*(.+)$/m.exec(text)?.[1]?.trim()?.replace(/^"|"$/g, '') ?? null)
     // A page with no project field cannot be attributed, so it is left out
     // rather than guessed into this project.
-    if (!stored || !wanted || projectKey(stored) !== wanted) continue
+    if (!stored || !wanted || groupKeyOf(stored) !== wanted) continue
     out.push({
       file: entry,
       key: `${harness ?? '?'}:${id ?? '?'}`,

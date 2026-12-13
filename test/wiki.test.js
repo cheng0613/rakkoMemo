@@ -315,3 +315,27 @@ test('a title carrying the truncation tail is cleaned in the page and its links'
   assert.ok(!page.includes('(+8760 chars)'), 'the tail must not reach the page')
   assert.match(page, /^# A very long first line that was cut$/m)
 })
+
+// A project page lists the other sessions in the same project. For sessions with no
+// project at all - Cindy keeps one conversation per dialogue UUID - "the same
+// project" has to mean the same group the session list uses, or the page lists
+// exactly one session: itself.
+//
+// Measured before the fix: five sessions digested into that group, and the page
+// reported `sessions_merged: 3` for a run that had written five, because each write
+// could only see its own page.
+test('sessions with no project share one page, not one page each', () => {
+  const address = (n) =>
+    `C:/Users/x/AppData/Roaming/Cindy/owners/abc/dialogues/2026-12-11/0000000${n}-1111-2222-3333-44444444444${n}`
+  const sessions = [1, 2, 3].map((n) => ({
+    harness: 'cindy',
+    id: `s${n}`,
+    title: `session ${n}`,
+    cwd: address(n),
+  }))
+  const slugs = sessions.map((s) => projectSlug(s.cwd))
+  assert.deepEqual(slugs, ['unknown', 'unknown', 'unknown'], 'all three belong to one group')
+
+  // And a real project keeps its own slug, so this did not collapse everything.
+  assert.notEqual(projectSlug('/work/loop-forge'), 'unknown')
+})
