@@ -339,3 +339,50 @@ test('sessions with no project share one page, not one page each', () => {
   // And a real project keeps its own slug, so this did not collapse everything.
   assert.notEqual(projectSlug('/work/loop-forge'), 'unknown')
 })
+
+// A project page describes a project. Its title and summary are therefore not "the
+// latest session's" - they are the best description available, and a session that
+// says less must not replace one that says more.
+//
+// Measured on `rakko-agent`, 49 sessions: the page was titled `只说两个字：你好` and its
+// summary said that instruction was unrelated to the project, because that session
+// happened to be digested last. The decisions beneath it were the real content.
+test('a smaller session does not retitle or re-summarise a project page', () => {
+  const { dir, config } = tempWiki()
+  const big = {
+    harness: 'claude',
+    id: 'big',
+    title: 'rakko-agent',
+    cwd: '/proj/rakko-agent',
+  }
+  const small = { harness: 'claude', id: 'small', title: '只说两个字：你好', cwd: '/proj/rakko-agent' }
+
+  writeWiki({
+    session: big,
+    turns: Array.from({ length: 40 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      at: 1000 + i,
+      parts: [{ kind: i % 2 ? 'assistant' : 'user', text: `turn ${i} about the project` }],
+    })),
+    summary: 'rakko-agent 是一个 Electron + React 桌面应用，当前在 Phase 3。',
+    config,
+  })
+
+  writeWiki({
+    session: small,
+    turns: [{ role: 'user', at: 9, parts: [{ kind: 'user', text: '只说两个字：你好' }] }],
+    summary: '用户要求仅回复你好两个字。',
+    config,
+  })
+
+  const { projects } = readWiki(config)
+  const page = fs.readFileSync(projects[0].file, 'utf8')
+  assert.match(page, /^title: "rakko-agent"$/m, 'the bigger session keeps the title')
+  assert.match(page, /Electron \+ React/, 'and keeps the summary')
+  // The newest session's turns still appear in  - that section is about the
+  // latest exchange, and hiding it would lose real content. What must not happen is
+  // the greeting becoming the page's own name or summary.
+  const head = page.split('## 最近对话')[0]
+  assert.equal(/只说两个字/.test(head), false, 'the greeting does not title or summarise the page')
+  fs.rmSync(dir, { recursive: true, force: true })
+})

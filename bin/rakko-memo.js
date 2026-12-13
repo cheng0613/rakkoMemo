@@ -683,10 +683,21 @@ async function digest(opts) {
     if (done >= limit) break
     // Sessions that are worth a page, newest first: an empty session summarises to
     // nothing and would spend a model call to say so.
+    // Largest first.
+    //
+    // The page's title and summary belong to the biggest session that has been
+    // digested, not the newest - `renderProjectPage` enforces that by refusing to let
+    // a smaller session replace them. Sorting this way means the first write is
+    // already the right one, so a partial run leaves a page described correctly
+    // rather than described by whatever happened to be last.
+    //
+    // Before this the order was "most recently updated", and on `rakko-agent` that
+    // meant a 49-session codebase whose page was titled after the session where the
+    // user typed `只说两个字：你好`.
     const sessions = store
       .list()
       .filter((s) => projectKeyOf(s.cwd) === project.key && (s.turnCount ?? 0) > 0)
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .sort((a, b) => (b.turnCount ?? 0) - (a.turnCount ?? 0))
 
     if (sessions.length === 0) continue
     console.log(`\n== ${project.name}  (${sessions.length} non-empty sessions) ==`)

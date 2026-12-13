@@ -90,6 +90,7 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // the {text, adoptedFrom} record returned by readPreviousPage.
   const priorText = (typeof previous === 'string' ? previous : previous?.text) ?? ''
   const priorDecisions = readSection(priorText, '已定决策')
+  const priorSummary = readProseSection(priorText, '摘要')
 
   body.push('---')
   body.push(`project: ${session.cwd || 'unknown'}`)
@@ -109,8 +110,26 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // The page's own title is cleaned like every other surface. Left raw, a session
   // whose title is its first line shows `… (+8760 chars)` as part of the name - in
   // the front matter, the H1, and every link to this page.
-  const pageTitle = cleanRelatedTitle(session.title)
+  // The page's title survives a smaller session, on the same grounds as the summary:
+  // `rakko-agent` was titled `只说两个字：你好` because that session was written last.
+  const incomingTitle = cleanRelatedTitle(session.title)
+  const priorTitle = /^title:\s*(.+)$/m.exec(priorText)?.[1]?.trim()?.replace(/^"|"$/g, '') ?? null
+  const body_turns = (turns ?? []).length
+  const pageTitle =
+    body_turns >= (Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1]) || 0)
+      ? incomingTitle || priorTitle
+      : priorTitle || incomingTitle
   if (pageTitle) body.push(`title: ${JSON.stringify(pageTitle)}`)
+  // The size of the session the page's title and summary came from - NOT the session
+  // writing this version.
+  //
+  // Recording the writer's own size made the field useless immediately: a one-turn
+  // session wrote `page_turns: 1` while keeping the 400-turn title, so the next write
+  // compared against 1 and any session would win. The field has to describe the
+  // description, not the writer.
+  const describedBy =
+    body_turns >= (Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1]) || 0) ? body_turns : Number(/^page_turns:\s*(\d+)$/m.exec(priorText)?.[1])
+  body.push(`page_turns: ${describedBy}`)
   body.push('---', '')
 
   body.push(`# ${pageTitle || path.basename(session.cwd || 'unknown')}`, '')
@@ -131,8 +150,22 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
     body.push(`\`${session.cwd}\` 当前不存在，页内描述的代码改动可能已丢失。`, '')
   }
 
-  if (summary) {
-    body.push('## 摘要', '', summary.trim(), '')
+  // The summary does not follow "most recent" - it follows "most substantial".
+  //
+  // Every other section is a merge: decisions accumulate, unfinished items are taken
+  // from the newest. The summary cannot accumulate, but taking the newest one is
+  // wrong in a way that is easy to miss. Measured on `rakko-agent`: 49 sessions, and
+  // the one written last happened to be a session where the user typed
+  // `只说两个字：你好`. The project page for a 49-session codebase ended up titled
+  // after that, with a summary saying the instruction was unrelated to the project -
+  // while the decisions beneath it were the real content.
+  //
+  // So a shorter summary does not replace a longer one. It describes less of the same
+  // project, and there is no reading of "newer" that makes it the better description.
+  const incoming = summary ? String(summary).trim() : ''
+  const kept = pickSummary(priorSummary, incoming)
+  if (kept) {
+    body.push('## 摘要', '', kept, '')
   } else {
     body.push('## 目标', '', firstUserGoal(turns) || '（未识别）', '')
   }
@@ -266,6 +299,36 @@ function mergeDecisions(prior, incoming) {
     seen.set(key, text)
   }
   return [...seen.values()]
+}
+
+
+/**
+ * Which summary a project page should carry.
+ *
+ * Longer wins, because both describe the same project and the longer one speaks for
+ * more of it. A tie goes to the incoming text, so a page being written for the first
+ * time at that length still updates.
+ */
+function pickSummary(prior, incoming) {
+  const a = String(prior ?? '').trim()
+  const b = String(incoming ?? '').trim()
+  if (!a) return b
+  if (!b) return a
+  return b.length >= a.length ? b : a
+}
+
+/** The prose of a `## title` section: everything until the next `##`. */
+function readProseSection(markdown, title) {
+  const lines = String(markdown ?? '').split('\n')
+  const start = lines.findIndex((line) => line.trim() === `## ${title}`)
+  if (start === -1) return null
+  const body = []
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^##\s/.test(lines[i])) break
+    body.push(lines[i])
+  }
+  const text = body.join('\n').trim()
+  return text || null
 }
 
 /** Pull the bullets of one `## title` section out of an existing page. */
