@@ -643,8 +643,21 @@ async function digest(opts) {
 
   // Largest projects first: they hold the characters, and a small project proves
   // nothing about whether this is worth doing for the rest.
+  // The group with no project is skipped by default.
+  //
+  // It holds the most turns on this machine - 75,096 of them - and it is the wrong
+  // place to start: 155 sessions whose working directory is a dialogue UUID, holding
+  // a LoRA tutorial, a terminal comparison, a BaZi question and a UI refactor. They
+  // share a directory shape and nothing else, so the page they would share is a page
+  // about nothing. Measured by running it first: nine sessions landed on one page
+  // with no common subject.
+  //
+  // `--include-unassigned` puts it back, for when a reader wants those sessions
+  // digested one by one; the per-session pages are still useful on their own.
+  const skipUnassigned = !opts['include-unassigned']
   const ordered = projects
     .filter((p) => !only || p.key.includes(only) || p.name.toLowerCase() === String(only).toLowerCase())
+    .filter((p) => !skipUnassigned || p.key !== 'unknown')
     .sort((a, b) => b.turns - a.turns)
 
   if (ordered.length === 0) {
@@ -657,6 +670,7 @@ async function digest(opts) {
   console.log(`projects  ${ordered.length}${only ? ` (matching ${only})` : ''}`)
   console.log(`model     ${available ? 'available' : 'NOT configured - pages will have no overview'}`)
   console.log(`budget    ${limit} sessions, ${maxTurns} turns each`)
+  if (skipUnassigned) console.log('skipping  the group with no project (--include-unassigned to include it)')
   console.log('')
 
   let done = 0

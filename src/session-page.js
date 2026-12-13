@@ -147,12 +147,35 @@ export function renderSessionPage({ session, compressed, archive, related = [] }
     body.push('## 总览', '', demoteHeadings(overview), '')
   }
 
-  for (const part of parts) {
-    const range =
-      Number.isInteger(part.startTurn) && Number.isInteger(part.endTurn)
-        ? `第 ${part.startTurn + 1}–${part.endTurn + 1} 轮`
-        : '轮次未知'
-    body.push(`## ${range}`, '', demoteHeadings(part.text), '')
+  // The parts are listed, not printed.
+  //
+  // A page that inlines every part is 100–136 KB on this machine - larger than a
+  // context window, and nobody reads it. What a reader wants from a page is the
+  // overview; what an agent wants next is one specific stretch, which
+  // `relay_archive(around=…)` already answers from the verbatim transcript.
+  //
+  // So the page keeps the structure - which stretches exist, how long each is - and
+  // leaves the text where it can be fetched on demand. Nothing is lost: the parts are
+  // in the compression cache, and the archive is the original.
+  //
+  // A page with a single part has nothing to list, and its overview IS the part - so
+  // printing it there is not duplication, it is the whole content.
+  const single = parts.length === 1 && !overview
+  if (single) {
+    body.push('## 全文摘要', '', demoteHeadings(parts[0].text), '')
+  } else if (parts.length > 0) {
+    body.push('## 分段目录', '')
+    body.push('原文按段概括。每段的内容不在这里，用下面的方式按需读：', '')
+    body.push('| 段 | 轮次 | 长度 |', '| --- | --- | --- |')
+    for (const part of parts) {
+      const range =
+        Number.isInteger(part.startTurn) && Number.isInteger(part.endTurn)
+          ? `第 ${part.startTurn + 1}–${part.endTurn + 1} 轮`
+          : '轮次未知'
+      const size = part.text ? `${Math.round(part.text.length / 100) / 10}k 字符` : '未概括'
+      body.push(`| ${Number.isInteger(part.index) ? part.index + 1 : '-'} | ${range} | ${size} |`)
+    }
+    body.push('')
   }
 
   // A failure in one part is reported on the page rather than hidden. A page that

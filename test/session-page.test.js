@@ -52,20 +52,36 @@ const compression = (over = {}) => ({
   ...over,
 })
 
-test('each section names the turns it rests on', () => {
+test('each segment names the turns it rests on', () => {
   const text = renderSessionPage({ session: session(), compressed: compression(), archive: { turns: 30 } })
-  // Turn numbers are shown 1-based because that is what relay_archive takes.
-  assert.match(text, /## 第 1–12 轮/)
-  assert.match(text, /## 第 13–30 轮/)
-  assert.match(text, /第一段/)
+  // Turn numbers are shown 1-based because that is what relay_archive takes. The
+  // segment TEXT is no longer printed - a page inlining every part was 100-136 KB on
+  // this machine - but the ranges still have to be there, because they are how a
+  // reader asks for the stretch it wants.
+  assert.match(text, /第 1–12 轮/)
+  assert.match(text, /第 13–30 轮/)
+  assert.equal(text.includes('第一段'), false, 'segment text stays in the cache, not on the page')
 })
 
-test('the overview is rendered as its own section, before the parts', () => {
+test('the overview is rendered as its own section, before the segment index', () => {
   const text = renderSessionPage({ session: session(), compressed: compression() })
   const overviewAt = text.indexOf('## 总览')
-  const firstPartAt = text.indexOf('## 第 1–12 轮')
+  const indexAt = text.indexOf('## 分段目录')
   assert.ok(overviewAt > 0)
-  assert.ok(overviewAt < firstPartAt, 'the overview must come first: it is what the page is about')
+  assert.ok(indexAt > 0)
+  assert.ok(overviewAt < indexAt, 'the overview must come first: it is what the page is about')
+})
+
+test('a single-part session prints its part, because the part IS the page', () => {
+  // The index exists to tell a reader which stretch to fetch. With one part there is
+  // nothing to choose between, so listing a table of one row would be ceremony.
+  const one = compression({
+    overview: null,
+    parts: [{ index: 0, startTurn: 0, endTurn: 9, turns: 10, chars: 400, text: '唯一的正文。' }],
+  })
+  const text = renderSessionPage({ session: session(), compressed: one })
+  assert.match(text, /唯一的正文/)
+  assert.equal(text.includes('## 分段目录'), false)
 })
 
 test('headings inside the model\'s output are demoted, not promoted to page sections', () => {
@@ -93,7 +109,10 @@ test('headings inside the model\'s output are demoted, not promoted to page sect
 })
 
 test('a demoted heading never becomes an empty line', () => {
-  const deep = compression({ parts: [{ index: 0, startTurn: 0, endTurn: 3, turns: 4, chars: 10, text: '### 深层标题\n正文' }] })
+  // Checked through the overview, which is what the page prints now. The rule is
+  // about how model output is demoted wherever it appears, so where the text lives
+  // does not change what is being tested.
+  const deep = compression({ overview: '### 深层标题\n正文' })
   const text = renderSessionPage({ session: session(), compressed: deep })
   // ### -> #####, still a heading.
   assert.match(text, /^##### 深层标题$/m)
@@ -101,9 +120,7 @@ test('a demoted heading never becomes an empty line', () => {
 
 test('a hash inside a fenced block is content, not a heading', () => {
   // A pasted shell comment starts with `#`. Demoting it would corrupt the block.
-  const fenced = compression({
-    parts: [{ index: 0, startTurn: 0, endTurn: 1, turns: 2, chars: 10, text: '```sh\n# 安装依赖\nnpm i\n```' }],
-  })
+  const fenced = compression({ overview: '```sh\n# 安装依赖\nnpm i\n```' })
   const text = renderSessionPage({ session: session(), compressed: fenced })
   assert.match(text, /^# 安装依赖$/m, 'the shell comment must stay exactly as written')
   assert.ok(!/^### 安装依赖$/m.test(text))
@@ -177,7 +194,9 @@ test('a written page reads back, and lists by key', () => {
   writeSessionPage(config, { session: session(), compressed: compression() })
   const read = readSessionPage(config, session())
   assert.ok(read)
-  assert.match(read.text, /第一段/)
+  // The overview is what the page carries now; the segments are indexed by range.
+  assert.match(read.text, /这个会话在讨论跨 Harness 的会话转接/)
+  assert.match(read.text, /第 1–12 轮/)
 
   const list = listSessionPages(config)
   assert.deepEqual(list, ['cindy_75ba7d5e'])
