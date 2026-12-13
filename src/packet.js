@@ -458,7 +458,7 @@ function attachmentState(att) {
   return '已记录'
 }
 
-function toolInventory(turns) {
+export function toolInventory(turns) {
   const counts = new Map()
   const failed = []
   for (const turn of turns) {

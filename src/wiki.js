@@ -140,6 +140,16 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // compared against 1 and any session would win. The field has to describe the
   // description, not the writer.
   body.push(`page_turns: ${ours ? body_turns : priorTurns}`)
+  // Which sessions the tool table already includes, so a re-run does not add them
+  // again. In the front matter, not the body: the body is what a reader reads.
+  {
+    const counted = new Set(
+      [...priorText.matchAll(/^tool_counted:\s*(\S+)\s*$/gm)].map((m) => m[1]),
+    )
+    const fresh = projectToolUse(priorText, turns, session.id)
+    if (!fresh.alreadyCounted) counted.add(session.id)
+    for (const id of [...counted].slice(0, 500)) body.push(`tool_counted: ${id}`)
+  }
   body.push('---', '')
 
   body.push(`# ${pageTitle || path.basename(session.cwd || 'unknown')}`, '')
@@ -247,6 +257,34 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
     body.push('## 未完成', '')
     for (const p of pending) body.push(`- ${p}`)
     body.push('')
+  }
+
+  // What this project was actually operated with.
+  //
+  // Every decision above is text the model wrote. This section is not text at all: it
+  // is counted from the transcript, so it cannot be wrong in the way a summary can.
+  // For `rakko-agent` it says `bash` 125 times, `edit` 10, `write` 2, `read` 1 - which
+  // is the shape of the work, and nowhere else on the page says it.
+  //
+  // Measured across the project's sessions rather than the one being written, because
+  // "which tools does this project use" is a question about the project. A session that
+  // ran one `read` would otherwise speak for all 48.
+  const toolUse = projectToolUse(priorText, turns, session.id)
+  if (toolUse.total > 0) {
+    body.push('## 用过的工具', '')
+    body.push('从本项目的会话里数出来的，不是模型写的。', '')
+    body.push('| 工具 | 次数 |', '| --- | --- |')
+    // The key is normalised for counting; the label is for reading. `askuserquestion`
+    // is how three spellings were folded together, and it is not how anyone writes the
+    // tool's name.
+    for (const [name, count] of toolUse.counts.slice(0, 12)) body.push(`| \`${toolLabel(name)}\` | ${count} |`)
+    body.push('')
+    // Counted from the page plus this session, like the table. Reporting only this
+    // session's failures next to a table of the whole project's calls would read as a
+    // rate, and would be the wrong one.
+    if (toolUse.failures > 0) {
+      body.push(`工具调用里失败 ${toolUse.failures} 次（累计 ${toolUse.results} 次结果）。`, '')
+    }
   }
 
   body.push('## 最近对话', '')
@@ -459,6 +497,109 @@ function pickLonger(prior, incoming) {
   const a = String(prior ?? '').trim()
   const b = String(incoming ?? '').trim()
   return b.length > a.length ? b : a
+}
+
+
+
+/**
+ * A tool's name, spelled the way people write it.
+ *
+ * The counts are keyed on a normalised name so that `AskUserQuestion`, `ask_user_question`
+ * and `askuserquestion` are one row. That normalisation is a counting device, not a
+ * display name - `askuserquestion` is unreadable.
+ */
+const TOOL_LABELS = {
+  askuserquestion: 'ask_user_question',
+  toolsearch: 'tool_search',
+}
+
+function toolLabel(key) {
+  return TOOL_LABELS[key] ?? key
+}
+
+/**
+ * Tool use across everything this page knows: the counts already on the page, plus
+ * this session.
+ *
+ * The table is re-derived from the page each time rather than stored as a running
+ * total, so it cannot drift from what is displayed. The page is the record - the same
+ * rule the decisions follow.
+ */
+function projectToolUse(priorText, turns, sessionId = null) {
+  const counts = new Map()
+  let results = 0
+  let failures = 0
+  const prior = String(priorText ?? '')
+  // Tools are counted once per session.
+  //
+  // Without this the counts double on every run: the page already holds the table, the
+  // session is read again, and both are added. Measured - a second `digest` turned
+  // `bash` 1,292 into 2,584. The page records which sessions it has already counted, in
+  // the front matter, because the page is the record.
+  const counted = new Set(
+    [...prior.matchAll(/^tool_counted:\s*(\S+)\s*$/gm)].map((m) => m[1]),
+  )
+  // Already counted: report the table as the page has it, and add nothing.
+  if (sessionId && counted.has(sessionId)) {
+    const counted2 = new Map()
+    for (const line of prior.split('\n')) {
+      const row = /^\|\s*`([^`]+)`\s*\|\s*(\d+)\s*\|\s*$/.exec(line)
+      if (row) {
+        const name = row[1].toLowerCase().replace(/[_-]+/g, '')
+        counted2.set(name, (counted2.get(name) || 0) + Number(row[2]))
+      }
+    }
+    const fail = /工具调用里失败\s*(\d+)\s*次（累计\s*(\d+)\s*次结果）/.exec(prior)
+    return {
+      counts: [...counted2.entries()].sort((a, b) => b[1] - a[1]),
+      total: [...counted2.values()].reduce((a, b) => a + b, 0),
+      results: fail ? Number(fail[2]) : 0,
+      failures: fail ? Number(fail[1]) : 0,
+      alreadyCounted: true,
+    }
+  }
+  // Prior counts come back out of the table the page already carries.
+  for (const line of prior.split('\n')) {
+    const row = /^\|\s*`([^`]+)`\s*\|\s*(\d+)\s*\|\s*$/.exec(line)
+    if (row) {
+      const name = row[1].toLowerCase().replace(/[_-]+/g, '')
+      counts.set(name, (counts.get(name) || 0) + Number(row[2]))
+    }
+  }
+  // And the failure line, which is prose rather than a table row.
+  const priorFail = /工具调用里失败\s*(\d+)\s*次（累计\s*(\d+)\s*次结果）/.exec(prior)
+  if (priorFail) {
+    failures += Number(priorFail[1])
+    results += Number(priorFail[2])
+  }
+  for (const turn of turns ?? []) {
+    for (const part of turn.parts ?? []) {
+      if (part.kind === 'tool_call' && part.tool) {
+        // Keyed by lower-case name, because the harnesses disagree about spelling the
+        // same tool. Measured on `rakko-agent`: `bash` 1214 and `Bash` 78 were two rows,
+        // as were `edit`/`Edit`, `write`/`Write` and `ask_user_question`/
+        // `AskUserQuestion`. A table of twelve rows where eight are the same four tools
+        // is not a description of how the project was worked on.
+        // Case and separators both. `AskUserQuestion`, `ask_user_question` and
+        // `askuserquestion` are one tool; a table that lists them separately says the
+        // project used three things where it used one.
+        const name = String(part.tool)
+          .toLowerCase()
+          .replace(/[_-]+/g, '')
+        counts.set(name, (counts.get(name) || 0) + 1)
+      }
+      if (part.kind === 'tool_result') {
+        results += 1
+        if (part.error) failures += 1
+      }
+    }
+  }
+  return {
+    counts: [...counts.entries()].sort((a, b) => b[1] - a[1]),
+    total: [...counts.values()].reduce((a, b) => a + b, 0),
+    results,
+    failures,
+  }
 }
 
 /** The prose of a `## title` section: everything until the next `##`. */
