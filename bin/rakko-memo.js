@@ -22,6 +22,7 @@ import { buildProjectBrief, overviewSource } from '../src/aggregate.js'
 import { groupByProject, isAddressPath } from '../src/projects.js'
 import { projectKey } from '../src/project.js'
 import { archiveFiles } from '../src/archive.js'
+import { planAutoDigest, runFreeTier } from '../src/auto-digest.js'
 import { displayTitle } from '../src/title.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from '../src/warm.js'
 import { readCompressed, writeCompressed, compressSession } from '../src/compress.js'
@@ -193,6 +194,39 @@ function serve() {
     console.log(`\nrefreshing every ${interval}ms. Ctrl+C to stop.`)
   })
   store.start()
+
+  // The memory grows without being asked.
+  //
+  // Free tier only: sessions that already have a compression get their pages written,
+  // which costs nothing and takes milliseconds. A model run would spend the user's quota
+  // on startup and gets disabled the first time someone notices - and then the memory
+  // stops growing again, which is the state this is fixing.
+  //
+  // Deferred by a few seconds so the window can open first: a startup that waits on 239
+  // file reads is a startup that feels broken.
+  const autoAfter = Number(options['auto-digest-after'] ?? 5000)
+  if (autoAfter >= 0) {
+    const timer = setTimeout(() => {
+      runFreeTier(planAutoDigest(store, config), {
+        writePage: (session) => {
+          const cached = readCompressed(config, session, archiveFingerprint(config, session), session.updatedAt ?? null)
+          if (!cached) return Promise.resolve()
+          return writeCachedPage(store, session, cached)
+        },
+        onProgress: (session, project) => {
+          if (envValue('DEBUG')) console.error(`[auto] ${project.name} ${session.key}`)
+        },
+      })
+        .then(({ done, failed }) => {
+          if (done.length > 0 || failed.length > 0) {
+            console.log(`\nauto-digest: ${done.length} pages written, ${failed.length} failed`)
+            for (const f of failed.slice(0, 3)) console.log(`  ${f.key}: ${f.error}`)
+          }
+        })
+        .catch((err) => console.error(`auto-digest failed: ${err.message}`))
+    }, autoAfter)
+    timer.unref?.()
+  }
 
   const shutdown = () => {
     store.stop()
@@ -638,6 +672,36 @@ async function wiki(opts) {
  * Resumable by construction: a session whose compression cache is still valid is
  * skipped, so re-running continues rather than repeating.
  */
+/**
+ * Write one session's page from a compression that already exists.
+ *
+ * Shared by `digest` and the automatic free tier, because they must produce the same
+ * page: a project written by one and then the other would otherwise differ in ways
+ * nobody could explain.
+ *
+ * No model call. The compression is the input.
+ */
+async function writeCachedPage(store, session, cached, { maxTurns = 400 } = {}) {
+  const turns = store.turnsFor(session.key, { maxTurns }) || []
+  const packet = await buildPacket({
+    session,
+    turns,
+    config,
+    summarizer: null,
+    target: 'digest',
+    sessions: store.sessions,
+    turnCounts: new Map(),
+  })
+  writeWiki({
+    session,
+    turns,
+    summary: flattenOverview(cached),
+    packet,
+    config,
+    compression: { ...cached, compressedAt: cached.compressedAt ?? null },
+  })
+}
+
 async function digest(opts) {
   const store = new Store({ manifestDir: MANIFEST_DIR, config, sessionLimit: 2000 }).init()
   const projects = groupByProject(store.list())
@@ -735,24 +799,7 @@ async function digest(opts) {
         // one did forty-eight sessions' worth of page writes.
         done += 1
         try {
-          const turns = store.turnsFor(key, { maxTurns }) || []
-          const packet = await buildPacket({
-            session,
-            turns,
-            config,
-            summarizer: null,
-            target: 'digest',
-            sessions: store.sessions,
-            turnCounts: new Map(),
-          })
-          writeWiki({
-            session,
-            turns,
-            summary: flattenOverview(cached),
-            packet,
-            config,
-            compression: { ...cached, compressedAt: cached.compressedAt ?? null },
-          })
+          await writeCachedPage(store, session, cached, { maxTurns })
         } catch (err) {
           failed += 1
           console.log(`  ${key}  cached, page failed: ${err.message}`)
