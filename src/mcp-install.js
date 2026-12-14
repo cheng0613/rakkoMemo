@@ -50,10 +50,19 @@ export function configTargets(home = os.homedir()) {
     { agent: 'opencode', file: path.join(home, '.config', 'opencode', 'opencode.json'), shape: 'mcp' },
     { agent: 'codebuddy', file: path.join(home, '.codebuddy', 'mcp.json'), shape: 'mcpServers' },
     { agent: 'cursor', file: path.join(home, '.cursor', 'mcp.json'), shape: 'mcpServers' },
-    // Pi reads `~/.pi/agent/mcp.json` and uses the `mcpServers` shape, same as Claude.
-    // Measured from `pi mcp add`, which wrote `{"mcpServers": {}}` and named
-    // `.pi/mcp.json` (project scope) as the other location it looks in.
+    // Pi uses the `mcpServers` shape, same as Claude, and looks in up to two places.
+    //
+    // `PI_CODING_AGENT_DIR` overrides the default `~/.pi/agent`. On this machine Cindy
+    // sets it - to a path under `pi-agent-home/run-tmp/<hash>/bash-package-home` - so
+    // writing only the default wrote a file no pi ever read. `pi mcp list` reported
+    // "No MCP servers configured" while `~/.pi/agent/mcp.json` sat there looking right.
+    //
+    // Both are written. A pi launched outside Cindy reads the default; one hosted by
+    // Cindy reads the override; and neither is harmed by the other being present.
     { agent: 'pi', file: path.join(home, '.pi', 'agent', 'mcp.json'), shape: 'mcpServers' },
+    ...(process.env.PI_CODING_AGENT_DIR
+      ? [{ agent: 'pi', file: path.join(process.env.PI_CODING_AGENT_DIR, 'mcp.json'), shape: 'mcpServers' }]
+      : []),
   ]
 }
 

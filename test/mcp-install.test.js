@@ -218,12 +218,38 @@ test('findServerTable reports the key path it found, so the write goes back ther
 })
 
 test('the default targets cover the agents that exist, and nothing else', () => {
-  const targets = configTargets('/home/x')
-  const files = targets.map((t) => t.file.replace(/\\/g, '/'))
-  assert.ok(files.some((f) => f.endsWith('.claude.json')))
-  assert.ok(files.some((f) => f.includes('opencode')))
-  // No project paths: these are user-level agent configs only.
-  assert.ok(files.every((f) => f.startsWith('/home/x/') || f.startsWith('/home/x\\')))
+  // PI_CODING_AGENT_DIR is read from the environment, and a developer's own value would
+  // otherwise leak a real path into this assertion. The override is tested below.
+  const saved = process.env.PI_CODING_AGENT_DIR
+  delete process.env.PI_CODING_AGENT_DIR
+  try {
+    const targets = configTargets('/home/x')
+    const files = targets.map((t) => t.file.replace(/\\/g, '/'))
+    assert.ok(files.some((f) => f.endsWith('.claude.json')))
+    assert.ok(files.some((f) => f.includes('opencode')))
+    assert.ok(files.some((f) => f.includes('.pi/agent')), 'pi is a target')
+    // No project paths: these are user-level agent configs only.
+    assert.ok(files.every((f) => f.startsWith('/home/x/') || f.startsWith('/home/x\\')))
+  } finally {
+    if (saved !== undefined) process.env.PI_CODING_AGENT_DIR = saved
+  }
+})
+
+test('PI_CODING_AGENT_DIR adds a second pi target', () => {
+  // Cindy hosts pi and sets this variable, pointing at a directory under
+  // `pi-agent-home/run-tmp/<hash>/bash-package-home`. Writing only `~/.pi/agent/mcp.json`
+  // produced a file no hosted pi ever read: `pi mcp list` said "No MCP servers
+  // configured" while it sat there looking right.
+  const saved = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = '/hosted/pi-home'
+  try {
+    const files = configTargets('/home/x').map((t) => t.file.replace(/\\/g, '/'))
+    assert.ok(files.some((f) => f.includes('.pi/agent')), 'the default stays')
+    assert.ok(files.some((f) => f.startsWith('/hosted/pi-home')), 'the override is added')
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = saved
+  }
 })
 
 test('the report says what happened per file, including refusals', () => {
