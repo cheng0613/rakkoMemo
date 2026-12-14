@@ -11,6 +11,20 @@
   --bad: #ef6b6b;
   --bad-bg: #3a1f22;
   --warn-bg: #38301c;
+  /* Lines that carry a state's colour, and text that sits on the accent. These
+     were hard-coded hexes tuned for a dark surface; a light theme needs its own
+     values or the same border turns into a black bar on white. */
+  --ok-line: #245c44;
+  --warn-line: #5c4a24;
+  --bad-line: #6b2c30;
+  --bad-text: #f2a0a0;
+  --user-line: #23486e;
+  --on-accent: #0b1220;
+  --map-narrative: #4ea1a1;
+  --map-narrative-text: #a8dede;
+  --map-part: #6f8fa8;
+  --map-part-text: #c2d4e2;
+  --shadow: rgba(0, 0, 0, 0.5);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -353,13 +367,13 @@ aside {
   color: var(--muted);
   flex: none;
 }
-.badge.s-running, .badge.s-active { color: var(--ok); border-color: #245c44; }
-.badge.s-near_full { color: var(--warn); border-color: #5c4a24; background: var(--warn-bg); }
-.badge.s-stalled { color: var(--warn); border-color: #5c4a24; }
-.badge.s-quota_dead { color: var(--bad); border-color: #6b2c30; background: var(--bad-bg); }
+.badge.s-running, .badge.s-active { color: var(--ok); border-color: var(--ok-line); }
+.badge.s-near_full { color: var(--warn); border-color: var(--warn-line); background: var(--warn-bg); }
+.badge.s-stalled { color: var(--warn); border-color: var(--warn-line); }
+.badge.s-quota_dead { color: var(--bad); border-color: var(--bad-line); background: var(--bad-bg); }
 /* A conversation that stopped without an answer. Deliberately quieter than
    quota_dead: it is a loose end to notice, not a failure to act on now. */
-.badge.unanswered { color: var(--warn); border-color: #5c4a24; }
+.badge.unanswered { color: var(--warn); border-color: var(--warn-line); }
 
 .row2 {
   display: flex;
@@ -445,8 +459,8 @@ body.desktop header::after {
   border-radius: 3px;
   border: 1px solid var(--line);
 }
-.role.user { color: var(--accent); border-color: #23486e; }
-.role.assistant { color: var(--ok); border-color: #245c44; }
+.role.user { color: var(--accent); border-color: var(--user-line); }
+.role.assistant { color: var(--ok); border-color: var(--ok-line); }
 .role.tool { color: var(--muted); }
 
 .part { margin: 6px 0; }
@@ -476,7 +490,7 @@ body.desktop header::after {
   max-height: 240px;
   overflow: auto;
 }
-.part.tool_result.err pre { border-color: #6b2c30; color: #f2a0a0; }
+.part.tool_result.err pre { border-color: var(--bad-line); color: var(--bad-text); }
 .fold { color: var(--muted); font-size: 11px; cursor: pointer; }
 
 /* A handoff that succeeded but needs a human is not an error, and not a
@@ -543,7 +557,7 @@ body.desktop header::after {
 }
 .batch-foot button {
   padding: 6px 18px; border-radius: 6px; cursor: pointer; font: inherit;
-  background: var(--accent); color: #0b1220; border: 1px solid var(--accent); font-weight: 600;
+  background: var(--accent); color: var(--on-accent); border: 1px solid var(--accent); font-weight: 600;
 }
 .batch-foot button:disabled { background: var(--panel); color: var(--muted); border-color: var(--line); cursor: not-allowed; }
 
@@ -638,10 +652,10 @@ body.desktop header::after {
 
 .mm-origin { fill: var(--muted); font-size: 9px; font-family: var(--mono); }
 .mm-node.has-original rect { fill-dash: none; }
-.mm-node.k-narrative rect { stroke: #4ea1a1; }
-.mm-node.k-narrative text { fill: #a8dede; }
-.mm-node.k-part rect { stroke: #6f8fa8; }
-.mm-node.k-part text { fill: #c2d4e2; }
+.mm-node.k-narrative rect { stroke: var(--map-narrative); }
+.mm-node.k-narrative text { fill: var(--map-narrative-text); }
+.mm-node.k-part rect { stroke: var(--map-part); }
+.mm-node.k-part text { fill: var(--map-part-text); }
 
 /* ------------------------------------------------------------ map toolbar */
 
@@ -694,7 +708,7 @@ body.desktop header::after {
   padding: 4px 10px; font: inherit; font-size: 12px;
   background: var(--accent); color: var(--bg);
   border: none; border-radius: 5px; cursor: pointer;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 2px 10px var(--shadow);
 }
 
 /* The tray. Fixed bottom-right so it never scrolls away from the transcript, and
@@ -705,7 +719,7 @@ body.desktop header::after {
   max-height: min(60vh, 520px);
   display: flex; flex-direction: column;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 30px var(--shadow);
 }
 #tray .tray-head {
   display: flex; align-items: center; gap: 8px;
@@ -949,9 +963,19 @@ body.desktop header::after {
 /* ============================================================ 项目页 · 交给 · 回执
  *
  * Everything below belongs to the screens the design sketch added on top of the
- * original dark panel: the project page, the "交给" dialog and the receipt. They
- * use the light palette the sketch was drawn in, with a dark counterpart so the
- * theme switch means something. Nothing here changes a rule above it.
+ * original panel: the project page, the "交给" dialog and the receipt.
+ *
+ * There are two palettes, and the app is built from ONE of them at a time:
+ *
+ *   --bg / --panel / --line / --text ...   the whole app, defined at the top
+ *   --p-*                                  the sketch's names for the same roles
+ *
+ * The first version added `html[data-theme='light']` overrides for 21 selectors.
+ * That was the wrong shape and it is exactly what made light mode look broken: the
+ * stylesheet refers to the base variables 171 times, so 150 of them - the session
+ * rows, settings, the tree, the tray, the library, the map - kept their dark
+ * values while the page around them turned white. A theme has to redefine the
+ * variables every rule already reads, not re-state a hand-picked subset of rules.
  */
 
 :root {
@@ -962,8 +986,8 @@ body.desktop header::after {
   --p-ln2: #d5cdbe;
   --p-ink: #1c1a17;
   --p-ink2: #4b4740;
-  --p-ink3: #7b756a;
-  --p-ink4: #a8a196;
+  --p-ink3: #6b655a;
+  --p-ink4: #857f73;
   --p-ac: #2c6b57;
   --p-ac2: #e6f0eb;
   --p-warn: #8c5810;
@@ -982,7 +1006,7 @@ body.desktop header::after {
   --p-ink: #ebe8e0;
   --p-ink2: #b7b2a7;
   --p-ink3: #8a8479;
-  --p-ink4: #69645b;
+  --p-ink4: #827c72;
   --p-ac: #6fb39a;
   --p-ac2: #20302a;
   --p-warn: #d9a35c;
@@ -991,33 +1015,58 @@ body.desktop header::after {
   --p-bad2: #2e2321;
 }
 
-/* In light mode the whole app takes the sketch's palette, so the panel and the
-   project page are one surface rather than two themes side by side. */
-html[data-theme='light'] body { background: var(--p-bg); color: var(--p-ink); }
-html[data-theme='light'] header { background: var(--p-sf); border-bottom-color: var(--p-ln); }
-html[data-theme='light'] header h1 { color: var(--p-ink); }
-html[data-theme='light'] .sub,
-html[data-theme='light'] .muted { color: var(--p-ink3); }
-html[data-theme='light'] aside { background: var(--p-sf); border-right-color: var(--p-ln); }
-html[data-theme='light'] #sessions li { border-bottom-color: var(--p-ln); }
-html[data-theme='light'] #sessions li:hover { background: var(--p-sf2); }
-html[data-theme='light'] #sessions li.sel { background: var(--p-ac2); box-shadow: inset 2px 0 0 var(--p-ac); }
-html[data-theme='light'] #detail { background: var(--p-bg); }
-html[data-theme='light'] button,
-html[data-theme='light'] .tag,
-html[data-theme='light'] .badge {
-  background: var(--p-sf);
-  color: var(--p-ink2);
-  border-color: var(--p-ln);
+/* Light mode: the sketch's palette, assigned to the variables the whole
+   stylesheet already reads. Every surface, border and text colour moves at once,
+   so no rule is left half-themed. */
+html[data-theme='light'] {
+  --shadow: rgba(20, 18, 14, 0.16);
+  --bg: var(--p-bg);
+  --panel: var(--p-sf);
+  --panel-2: var(--p-sf2);
+  --line: var(--p-ln);
+  --text: var(--p-ink);
+  --muted: var(--p-ink3);
+  --accent: var(--p-ac);
+  --ok: #1f7a52;
+  --warn: var(--p-warn);
+  --bad: var(--p-bad);
+  --bad-bg: var(--p-bad2);
+  --warn-bg: var(--p-warn2);
+  --ok-line: #a9d4bd;
+  --warn-line: #e2c58f;
+  --bad-line: #e4b1aa;
+  --bad-text: var(--p-bad);
+  --user-line: #9fc4dd;
+  --on-accent: #ffffff;
+  --map-narrative: #2f7d7d;
+  --map-narrative-text: #1f5f5f;
+  --map-part: #4d6b85;
+  --map-part-text: #35506a;
 }
-html[data-theme='light'] .tag.on,
-html[data-theme='light'] button.primary { color: var(--p-ac); border-color: var(--p-ac); }
-html[data-theme='light'] .title { color: var(--p-ink); }
-html[data-theme='light'] .row2,
-html[data-theme='light'] .preview { color: var(--p-ink3); }
-html[data-theme='light'] .welcome h2,
-html[data-theme='light'] .welcome-lead { color: var(--p-ink2); }
-html[data-theme='light'] .welcome-card { background: var(--p-sf); border-color: var(--p-ln); }
+
+/* Dark mode: the base palette is already dark, so it is left alone. Only the
+   derived lines are stated, because the ones tuned for a dark surface differ
+   from the light ones and must not be inherited across a switch. */
+html[data-theme='dark'] {
+  --shadow: rgba(0, 0, 0, 0.5);
+  --ok-line: #245c44;
+  --warn-line: #5c4a24;
+  --bad-line: #6b2c30;
+  --bad-text: #f2a0a0;
+  --user-line: #23486e;
+  --on-accent: #0b1220;
+  --map-narrative: #4ea1a1;
+  --map-narrative-text: #a8dede;
+  --map-part: #6f8fa8;
+  --map-part-text: #c2d4e2;
+}
+
+/* The two colours that are not a variable anywhere else, because they are a
+   decision about this one button rather than a surface. */
+html[data-theme='light'] .batch-foot button { color: #fff; }
+html[data-theme='light'] #tray #tray-send,
+html[data-theme='light'] .pick-selection,
+html[data-theme='light'] .lib-chip.on { color: #fff; }
 
 /* Sidebar row additions: what the wiki page says about the project. */
 .project-now {
