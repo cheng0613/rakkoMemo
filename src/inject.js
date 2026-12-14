@@ -15,7 +15,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { resolvePacketDir } from './packet.js'
 
 /**
@@ -151,7 +151,7 @@ async function injectPiRpc(session, markdown, config) {
   fs.mkdirSync(sessionDir, { recursive: true })
 
   const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : resolvePacketDir(session, config).dir
-  const child = spawn(
+  const child = spawnBin(
     bin,
     [
       '--mode', 'rpc',
@@ -192,11 +192,7 @@ async function injectPiRpc(session, markdown, config) {
   const send = (record) => child.stdin.write(`${JSON.stringify(record)}\n`)
 
   const cleanup = () => {
-    try {
-      child.kill()
-    } catch {
-      /* already gone */
-    }
+    killTree(child)
     fs.rmSync(agentDir, { recursive: true, force: true })
   }
 
@@ -306,14 +302,13 @@ async function injectOpencode(session, markdown, config) {
   const existing = await ping(base)
   let child = null
   if (!existing) {
-    child = spawn(bin, ['serve', '--port', String(port), '--hostname', '127.0.0.1'], {
+    child = spawnBin(bin, ['serve', '--port', String(port), '--hostname', '127.0.0.1'], {
       cwd: session.cwd || process.cwd(),
       stdio: 'ignore',
-      windowsHide: true,
     })
     const up = await waitForServer(base, spec.startTimeoutMs ?? 30000)
     if (!up) {
-      child.kill()
+      killTree(child)
       return { ok: false, detail: `opencode serve did not come up on ${port}` }
     }
   }
@@ -341,7 +336,7 @@ async function injectOpencode(session, markdown, config) {
     }
   } finally {
     // Only stop the server we started; never one the user is already running.
-    if (child) child.kill()
+    if (child) killTree(child)
   }
 }
 
@@ -471,12 +466,7 @@ async function injectCli(spec, session, markdown, kind, config) {
     }
   }
 
-  const child = spawn(bin, args, {
-    cwd,
-    env,
-    windowsHide: true,
-    shell: false,
-  })
+  const child = spawnBin(bin, args, { cwd, env })
 
   let stdout = ''
   let stderr = ''
@@ -588,8 +578,94 @@ async function copyToClipboard(text) {
 
 /* --------------------------------------------------------------- shared */
 
+/**
+ * Find an executable by absolute path, relative path, or bare name on PATH.
+ *
+ * The bare-name case is the one that was broken. `config.inject.opencode.bin` defaults
+ * to `'opencode'`, and `path.resolve('opencode')` is `<cwd>/opencode` - which does not
+ * exist. So `injectOpencode` returned "binary not found", the tier-A attempt was
+ * recorded as a failure, and the handoff silently fell through to tier C: a file and a
+ * clipboard copy. Nothing said the automated path had never run.
+ *
+ * A bare name means "the one on PATH", which is what the default says.
+ */
 export function resolveBin(bin) {
   if (!bin) return null
-  const absolute = path.isAbsolute(bin) ? bin : path.resolve(bin)
-  return fs.existsSync(absolute) ? absolute : null
+  if (path.isAbsolute(bin)) return fs.existsSync(bin) ? bin : null
+
+  // A path with a separator is relative to the working directory, not a command name.
+  if (/[\\/]/.test(bin)) {
+    const relative = path.resolve(bin)
+    return fs.existsSync(relative) ? relative : null
+  }
+
+  const pathEnv = process.env.PATH ?? ''
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean)
+  // Windows executables need an extension; PATHEXT lists the ones that count.
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : ['']
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, bin + ext)
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
+      } catch {
+        // Unreadable directory entry; keep looking.
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Spawn a resolved executable.
+ *
+ * On Windows a `.CMD` or `.BAT` is a batch script, and `child_process.spawn` refuses to
+ * run one without a shell - `spawn EINVAL`. Measured with the real opencode: resolveBin
+ * found `opencode.CMD` on PATH, spawn threw EINVAL, and the tier-A injection would have
+ * failed on every handoff.
+ *
+ * `shell: true` with an argument that contains a space is the other trap: cmd.exe splits
+ * on whitespace, so a quoted path is needed. These binaries take only flags here, never
+ * a user-supplied string, so the quoting is for the executable path alone.
+ */
+/**
+ * Stop a process and everything it started.
+ *
+ * `child.kill()` signals one process. When `spawnBin` had to use a shell - a `.CMD` shim
+ * on Windows - that process is `cmd.exe`, and the real program is its child. Killing
+ * the shim leaves the program running.
+ *
+ * Measured with the real opencode: `spawnBin` started `opencode.CMD` (a volta shim that
+ * does `volta run %~n0 %*`), `child.kill()` ran, and `opencode.exe` was still listening
+ * on the handoff port afterwards. Every handoff would have left a headless server
+ * behind, holding the port, so the next one would attach to the stale instance.
+ *
+ * On Windows `/T` kills the tree. Elsewhere the child is the process.
+ */
+export function killTree(child) {
+  if (!child?.pid) return
+  if (process.platform === 'win32') {
+    try {
+      // Synchronous: the caller is usually a `finally` on its way out, and a spawned
+      // taskkill that has not run yet is a taskkill that never runs. Measured: the
+      // handoff returned ok and the server was still listening on its port.
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+      return
+    } catch {
+      // Fall through to the plain signal.
+    }
+  }
+  try {
+    child.kill()
+  } catch {
+    // Already gone.
+  }
+}
+
+export function spawnBin(bin, args, options = {}) {
+  const needsShell = /\.(?:cmd|bat)$/i.test(bin)
+  if (!needsShell) return spawn(bin, args, { windowsHide: true, shell: false, ...options })
+  return spawn(`"${bin}"`, args, { windowsHide: true, shell: true, ...options })
 }
