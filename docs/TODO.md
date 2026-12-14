@@ -1,6 +1,6 @@
 # 待办
 
-**方向性规划已经移到 [`MEMORY-LAYER-PLAN.md`](MEMORY-LAYER-PLAN.md)。**
+**方向性规划已经移到 [`PLAN.md`](PLAN.md)。**
 
 这份文件只保留：它取代了什么，以及当时为什么放弃原来的方向。作为历史记录。
 

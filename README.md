@@ -7,7 +7,7 @@ agent 同时读写同一个项目的判断、决策和踩过的坑。
 本机 929 天、580 个会话、47 个项目、75096 轮对话，其他记忆产品都读不到——
 因为它们要求 agent 主动写入，而这个项目直接读 harness 的本地存储。
 
-> 方向与路线图：[`docs/MEMORY-LAYER-PLAN.md`](docs/MEMORY-LAYER-PLAN.md)
+> **整体方案（唯一的当前 plan）：[`docs/PLAN.md`](docs/PLAN.md)**
 
 > **改 UI 或写设计稿之前，先读 [`docs/DEVELOPMENT-RULES.md`](docs/DEVELOPMENT-RULES.md)。**
 > 这个项目曾连续三轮"修复"了只存在于设计稿、从未在代码里存在过的问题。
