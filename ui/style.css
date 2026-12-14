@@ -936,3 +936,12 @@ body.desktop header::after {
 }
 
 .tree-hint { padding: 24px 4px; }
+
+/* A pick from the tree lands in the tray behind this view, so the confirmation has to
+   appear here too - otherwise the button looks inert. */
+.tree-notice {
+  padding: 6px 10px; margin-bottom: 10px;
+  border: 1px solid var(--ok); border-radius: 5px;
+  color: var(--ok); font-size: 12px;
+}
+#tree-pick:disabled { opacity: 0.55; cursor: default; }

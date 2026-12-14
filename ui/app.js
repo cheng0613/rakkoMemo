@@ -2167,6 +2167,10 @@ const tree = {
   session: null,
   block: 0,
   tools: false,
+  // Ranges picked from the tree, keyed `session:from-to`. Kept here rather than in
+  // state.tray because a range is not yet an excerpt: the text has to be fetched, and
+  // picking a block should not cost a round trip.
+  picked: new Set(),
   search: '',
   loading: false,
   error: null,
@@ -3252,6 +3256,13 @@ function renderTreeContent() {
     return
   }
 
+  // The button is only meaningful when a block is open, so it appears with one.
+  $('tree-pick').hidden = !(s.block && s.block.from !== null)
+  $('tree-pick').textContent = tree.picked.has(`${s.key}:${s.block?.from}-${s.block?.to}`)
+    ? '已加入托盘'
+    : '加入托盘'
+  $('tree-pick').disabled = tree.picked.has(`${s.key}:${s.block?.from}-${s.block?.to}`)
+
   const head = div('tree-head')
   const h = document.createElement('h2')
   h.textContent = s.session?.title || s.session?.key || '会话'
@@ -3288,7 +3299,65 @@ function renderTreeContent() {
     list.append(pad('这一块没有消息。'))
   }
 
-  box.replaceChildren(head, list)
+  // Said inside the view as well as in the tray: the tray is behind this screen, so a
+  // pick that only appeared there would look like the button did nothing.
+  const parts = []
+  if (tree.notice) {
+    const note = div('tree-notice')
+    note.textContent = tree.notice
+    parts.push(note)
+  }
+  parts.push(head, list)
+  box.replaceChildren(...parts)
+}
+
+/**
+ * Add a stretch of the open session to the tray the panel already sends from.
+ *
+ * The downstream is not duplicated: `state.tray` -> `/api/send-selection` ->
+ * `buildSelection` -> `inject` already exists and already records a receipt. This only
+ * produces the pick, which is the one thing the tree could not do.
+ *
+ * The text is the block's prose with tool output dropped - the same rule the packet
+ * follows. `turns` is 0-based because that is what `buildSelection` renders as turn
+ * numbers; the tree speaks 1-based ranges, so the conversion happens once, here.
+ */
+function treePickBlock() {
+  const s = tree.session
+  if (!s?.messages || !s.block) return null
+  const from = s.block.from
+  const to = s.block.to
+  if (from === null || to === null) return null
+  const prose = s.messages
+    .filter((m) => m.kind !== 'tool_call' && m.kind !== 'tool_result' && m.kind !== 'patch')
+    .map((m) => m.text)
+    .filter((t) => t && t.trim())
+    .join('\n\n')
+  if (!prose.trim()) return null
+  const [harness, ...rest] = s.key.split(':')
+  return {
+    kind: 'text',
+    harness,
+    session: rest.join(':'),
+    title: s.session?.title ?? null,
+    text: prose,
+    turns: Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from - 1 + i),
+    label: `第 ${from}–${to} 轮`,
+  }
+}
+
+function treeAddBlock() {
+  const pick = treePickBlock()
+  if (!pick) return
+  const id = `${tree.session.key}:${tree.session.block.from}-${tree.session.block.to}`
+  if (tree.picked.has(id)) return
+  tree.picked.add(id)
+  state.tray.push(pick)
+  renderTray()
+  // The tray lives in the panel behind this view, so a pick that is added silently
+  // would look like the button did nothing.
+  tree.notice = `已加入托盘：第 ${tree.session.block.from}–${tree.session.block.to} 轮（共 ${state.tray.length} 项）`
+  renderTreeContent()
 }
 
 $('tree-open').onclick = () => setTreeOpen(!tree.open)
@@ -3302,6 +3371,7 @@ $('tree-tools').onchange = (e) => {
   // two filters would drift.
   if (tree.session?.key) loadTreeBlock(tree.session.key, tree.block)
 }
+$('tree-pick').onclick = () => treeAddBlock()
 $('tree-back').onclick = () => {
   tree.session = null
   renderTreeNav()
