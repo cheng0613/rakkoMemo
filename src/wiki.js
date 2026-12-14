@@ -19,6 +19,7 @@
 // every agent and outlives every session, so an unredacted credential in it
 // becomes a plaintext file on disk.
 
+import { lastingFailures } from './failures.js'
 import { dataDir, wikiRoot } from './paths.js'
 // Re-exported so every existing `from '../src/wiki.js'` caller keeps working.
 // `paths.js` is where it belongs: it is the one module that resolves the data
@@ -292,9 +293,22 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
     body.push('')
   }
 
-  const failures = recentFailures(turns)
+  // Failures the session never recovered from.
+  //
+  // This used to be the first line of any error any tool returned, which produced a
+  // section whose only entry on a 1,426-turn project was a raw JSON envelope:
+  // `{"status":"error","success":false,"result":{"type":"execute_command_result",…`.
+  // A reader cannot act on that, and it occupied the place where an answer should be.
+  //
+  // It is still here, but only for failures that say something: measured across every
+  // session on this machine, 448 errors reduce to 23 that were never followed by the
+  // same tool working, and most of those are permission prompts and harness transport
+  // errors that occur in every project equally. Those are filtered, because a
+  // "known problem of this project" that appears in every project's page is not one.
+  const failures = lastingFailures(turns)
   if (failures.length) {
     body.push('## 已知问题', '')
+    body.push('> 会话结束时仍未恢复的失败。不是模型对项目的判断——只在工具确实报了错、', '> 且同一工具之后再没成功过时记录。', '')
     for (const f of failures) body.push(`- ${f}`)
     body.push('')
   }
@@ -1052,21 +1066,6 @@ function hasEnoughSubstance(subject, { strict }) {
   return cjk >= cjkMinimum || words >= wordMinimum
 }
 
-function recentFailures(turns, limit = 6) {
-  const out = []
-  for (let i = turns.length - 1; i >= 0 && out.length < limit; i--) {
-    for (const part of turns[i].parts) {
-      if (part.kind !== 'tool_result' || !part.error) continue
-      const text = truncate((part.text || 'tool failed').split('\n')[0], 160)
-      if (!out.includes(text)) out.push(text)
-    }
-    if (typeof turns[i].error === 'string' && turns[i].error) {
-      const text = truncate(turns[i].error.split('\n')[0], 160)
-      if (!out.includes(text)) out.push(text)
-    }
-  }
-  return out
-}
 
 /** The last few prose turns, skipping pure tool output and mangled text. */
 function recentDialogue(turns, limit = 6) {
