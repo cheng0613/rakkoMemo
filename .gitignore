@@ -27,3 +27,6 @@ vendor/
 # are shared through OpenDesign, not through git, and each session leaves a
 # project directory plus every revision beside it.
 opendesign-projects/
+
+# Working directory for throwaway scripts and measurements.
+/.tmp/
