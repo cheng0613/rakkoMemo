@@ -200,6 +200,8 @@ export function renderProjectPage({ session, turns, summary, packet, previous, s
   // their reasoning, not a mirror of the code. Anything with a concrete value - a colour,
   // a version, a path - is what it was WHEN THE SESSION RAN, which may be a proposal.
   body.push(
+    '> **来源**：本页由 rakko-memo 从历史会话压缩生成，与该项目所在 Harness 的原生记忆（`MEMORY.md`）无关。',
+    '> ',
     '> 本页记的是**会话里讨论过、定过的**，不是代码现状。',
     '> 适合回答：这个项目在做什么、当时为什么这么定、卡在哪。',
     '> 不适合直接回答：某个值现在是多少（颜色、版本号、路径）——这类一律以代码为准，',

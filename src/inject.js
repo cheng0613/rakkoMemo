@@ -147,7 +147,11 @@ async function injectPiRpc(session, markdown, config) {
     'utf8',
   )
 
-  const sessionDir = spec.sessionDir || path.join(os.tmpdir(), 'sessionbus-pi-sessions')
+  let sessionDir = spec.sessionDir || path.join(os.tmpdir(), 'sessionbus-pi-sessions')
+  // Expand ~ to home directory if it starts with it
+  if (sessionDir.startsWith('~')) {
+    sessionDir = path.join(os.homedir(), sessionDir.slice(1))
+  }
   fs.mkdirSync(sessionDir, { recursive: true })
 
   const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : resolvePacketDir(session, config).dir
