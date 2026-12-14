@@ -380,3 +380,35 @@ test('the packet reports how many credentials it removed', async () => {
   assert.ok(result.redactedKinds.includes('api-key'))
   assert.ok(!result.markdown.includes(secret))
 })
+
+test('pi with provider enabled routes to A:rpc tier (not C:file fallback)', async () => {
+  // This verifies P1 from the handoff plan: when config.inject.pi is properly
+  // enabled with a provider, the inject() function tries A:rpc before falling
+  // back to C:file. This test does not actually run pi; it checks that:
+  // 1. When pi is not reachable, A:rpc is still attempted first
+  // 2. The fallback to C:file works (injectFile always succeeds with manual: true)
+  const baseConfig = structuredClone(DEFAULT_CONFIG)
+  baseConfig.inject.pi = {
+    enabled: true,
+    bin: 'pi-binary-not-found', // Will fail, tier must still be tried
+    provider: { baseUrl: 'http://localhost:5000/v1', model: 'some-model' },
+  }
+
+  const session = { id: 'test-pi-tier', harness: 'claude', title: 'Test' }
+  const result = await inject({
+    target: 'pi',
+    session,
+    markdown: '## Test\nSome content',
+    config: baseConfig,
+  })
+
+  // When pi fails but file is enabled, the result should be ok (via C:file) but manual.
+  assert.equal(result.ok, true, 'inject should succeed via C:file fallback')
+  assert.equal(result.manual, true, 'C:file result is always manual')
+  assert.equal(result.tier, 'C:file', 'tier should be C:file after pi fails')
+
+  // Crucially, A:rpc was attempted first (shown in attempted list).
+  assert.ok(result.attempted && result.attempted.length > 0, 'should have attempted A:rpc')
+  assert.equal(result.attempted[0].tier, 'A:rpc', 'A:rpc must be tried first for pi')
+  assert.match(result.attempted[0].error, /binary not found/, 'should show why A:rpc failed')
+})
