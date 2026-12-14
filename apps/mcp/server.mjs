@@ -372,16 +372,54 @@ const TOOLS = [
   {
     name: 'relay_search',
     description:
-      'Search the full archived transcripts of past sessions for specific words, returning short fragments rather than whole conversations. ' +
-      'Use this when you need to know why something was decided, or what was already tried, without reading an entire session. ' +
-      'All query terms must appear in the same turn. Matching is keyword-based, so synonyms are missed: search the words that were actually used.',
+      'Search the whole memory: project pages, session pages, compressions, and archived transcripts. ' +
+      'Use this when you half-remember something - a decision, a phrase, a file name - and do not know which project page holds it. ' +
+      'Results are labelled by layer: a project-page hit is a conclusion merged across sessions; an archive hit is the words actually typed. ' +
+      'All query terms must appear in the same line or turn. Matching is keyword-based, so synonyms are missed: search the words that were actually used.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Words to find. Every term must appear in the same line or turn.' },
+        harness: { type: 'string', description: 'Restrict to one harness, e.g. "pi", "claude", "cindy".' },
+        project: { type: 'string', description: 'Restrict to a project slug, path, or name.' },
+        limit: { type: 'number', description: `Maximum matches to return (default ${8}, max ${50}).` },
+        layers: {
+          type: 'array',
+          items: { type: 'string', enum: ['wiki', 'session', 'compressed', 'archive'] },
+          description:
+            'Which layers to search. Default: all. Pass ["wiki"] for conclusions only, ' +
+            'or ["archive"] for the original words only.',
+        },
+      },
+      required: ['query'],
+    },
+    async run(args) {
+      const { searchMemory, renderSearch } = await imp('src/memory-search.js')
+      const layered = searchMemory(config, {
+        query: args.query,
+        harness: args.harness,
+        project: args.project,
+        layers: args.layers,
+        limit: args.limit,
+      })
+      if (layered.error) return 'search needs a non-empty query.'
+      return renderSearch(layered)
+    },
+  },
+  {
+    // Kept because the old name is in agents' history, and because a caller that wants
+    // only the original words should have a way to say so without guessing the layers.
+    name: 'relay_search_archive',
+    description:
+      'Search only the archived original transcripts. Equal to relay_search with layers=["archive"], ' +
+      'and the right tool when you need the exact words rather than a summary. All terms must appear in the same turn.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Words to find. Every term must appear in the same turn.' },
-        harness: { type: 'string', description: 'Restrict to one harness, e.g. "pi", "claude", "cindy".' },
+        harness: { type: 'string', description: 'Restrict to one harness.' },
         project: { type: 'string', description: 'Restrict to sessions mentioning this path or name.' },
-        limit: { type: 'number', description: `Maximum fragments to return (default ${8}, max ${50}).` },
+        limit: { type: 'number', description: 'Maximum fragments to return (default 8, max 50).' },
       },
       required: ['query'],
     },

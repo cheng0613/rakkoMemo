@@ -121,7 +121,10 @@ test('each archive tool declares a required input schema', async () => {
 
 test('relay_search returns fragments and says how to read more', async () => {
   await withServer(async ({ call, waitFor }) => {
-    call('s1', 'relay_search', { query: 'Electron Tauri' })
+    // relay_search now reads every layer, so the assertion is about the archive layer it
+    // finds here rather than about the tool being archive-only. relay_search_archive is
+    // the way to ask for just this layer, and is exercised below.
+    call('s1', 'relay_search', { query: 'Electron Tauri', layers: ['archive'] })
     const text = textOf(await waitFor('s1'))
     assert.match(text, /1 match/)
     assert.match(text, /Tauri/)
@@ -129,12 +132,22 @@ test('relay_search returns fragments and says how to read more', async () => {
   })
 })
 
+test('relay_search_archive is still reachable under its own name', async () => {
+  // Old name in agents' history, and the natural way to say "only the original words".
+  await withServer(async ({ call, waitFor }) => {
+    call('s1b', 'relay_search_archive', { query: 'Electron Tauri' })
+    const text = textOf(await waitFor('s1b'))
+    assert.match(text, /1 match/)
+    assert.match(text, /relay_archive/)
+  })
+})
+
 test('relay_search reports when nothing matched, and why it might', async () => {
   await withServer(async ({ call, waitFor }) => {
     call('s2', 'relay_search', { query: '不存在的词' })
     const text = textOf(await waitFor('s2'))
-    assert.match(text, /No turn contains/)
-    assert.match(text, /literal/i, 'it should explain that matching is keyword-based')
+    assert.match(text, /no match/)
+    assert.match(text, /Nothing in this project/, 'it should say which layers it looked in')
   })
 })
 
