@@ -22,7 +22,6 @@ import {
   truncate,
 } from './schema.js'
 
-const PLACEHOLDER = /\$\{?(\w+)\}?/g
 
 /** Read a manifest from disk and validate its shape. */
 export function loadManifest(file) {
@@ -1312,9 +1311,4 @@ export function toEpoch(value) {
   }
   const parsed = Date.parse(String(value))
   return Number.isNaN(parsed) ? undefined : parsed
-}
-
-/** Substitute :name style params in a SQL string for diagnostics. */
-export function describeSql(sql, params) {
-  return sql.replace(PLACEHOLDER, (whole, name) => String(params[name] ?? whole))
 }

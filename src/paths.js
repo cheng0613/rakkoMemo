@@ -81,14 +81,6 @@ export function envValue(name, env = process.env) {
   return env[modern] ?? env[legacy] ?? null
 }
 
-/** Is this install still on the old directory name? */
-export function needsMigration() {
-  const home = os.homedir()
-  const legacy = path.join(home, LEGACY_DIR_NAME)
-  const modern = path.join(home, APP_DIR_NAME)
-  return exists(legacy) && !exists(modern)
-}
-
 function exists(p) {
   try {
     fs.statSync(p)

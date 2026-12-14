@@ -148,19 +148,3 @@ export function checkManifest(manifest) {
 
   return problems
 }
-
-/**
- * Every problem across a set of manifests, keyed by id.
- *
- * Used at startup: a manifest with a problem is reported and then still loaded, because
- * one broken adapter must not stop the other four from working. Reporting it as fatal
- * would turn a typo in the least useful source into a tool that does nothing.
- */
-export function checkManifests(manifests) {
-  const out = []
-  for (const manifest of manifests ?? []) {
-    const problems = checkManifest(manifest)
-    if (problems.length > 0) out.push({ id: manifest.id, file: manifest.file, problems })
-  }
-  return out
-}

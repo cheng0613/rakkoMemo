@@ -57,14 +57,3 @@ export async function writeCachedPage(config, store, session, cached, { maxTurns
     compression: { ...cached, compressedAt: cached.compressedAt ?? null },
   })
 }
-
-/** The cached compression for a session, or null when there is none to use. */
-export function cachedCompression(config, session) {
-  try {
-    // `updatedAt` is the anchor when there is no archive. Omitting it makes every
-    // cache unverifiable and the function silently returns null.
-    return readCompressed(config, session, null, session.updatedAt ?? null) ?? null
-  } catch {
-    return null
-  }
-}

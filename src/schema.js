@@ -75,9 +75,6 @@ export const PART_KINDS = [
   'attachment',
 ]
 
-/** Roles that carry no conversation content and should not reach a handoff. */
-export const NOISE_ROLES = new Set(['meta'])
-
 export function makePart(kind, fields = {}) {
   if (!PART_KINDS.includes(kind)) throw new Error(`unknown part kind: ${kind}`)
   const part = { kind }

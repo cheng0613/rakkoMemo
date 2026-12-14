@@ -173,5 +173,3 @@ export const STATE_LABELS = {
   quota_dead: '额度耗尽',
   stalled: '中断',
 }
-
-export const STATE_ORDER = ['quota_dead', 'near_full', 'stalled', 'running', 'active', 'idle']
