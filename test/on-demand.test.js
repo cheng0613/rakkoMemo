@@ -16,7 +16,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { sessionsForSlug, ensureProjectPage } from '../src/on-demand.js'
+import { sessionsForSlug, ensureProjectPage, pageFromCache } from '../src/on-demand.js'
 import { readCompressed, writeCompressed } from '../src/compress.js'
 import { projectSlug } from '../src/wiki.js'
 
@@ -110,5 +110,46 @@ test('a compression written by a previous call is reused, not recomputed', async
   const result = await ensureProjectPage(store, config, { available: true }, PROJ, { budget: 1 })
   assert.equal(result.compressedNow.length, 0, 'nothing was compressed')
   assert.ok(result.already.includes('pi:a'), 'the existing compression was used')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('an existing compression is rendered for free, and not only from the top session', async () => {
+  // Measured on `rakkomemo`: sixteen sessions, the largest four uncompressed, the fifth
+  // with a cache. A check that only looked at the head said "no compression on disk" and
+  // asked the caller for a budget - while a page was one write away.
+  const { dir, config } = tempConfig()
+  const big = { key: 'pi:big', harness: 'pi', id: 'big', cwd: 'C:/proj', turnCount: 7393, updatedAt: 1_700_000_004_000 }
+  const small = { key: 'pi:small', harness: 'pi', id: 'small', cwd: 'C:/proj', turnCount: 40, updatedAt: 1_700_000_000_000 }
+  const store = fakeStore([big, small], {
+    'pi:big': [turn('big but uncompressed')],
+    'pi:small': [turn('small and compressed')],
+  })
+
+  writeCompressed(config, small, { parts: [{ index: 0, text: '## 已定决策\n- 用 SQLite\n' }] }, null, small.updatedAt)
+
+  let called = 0
+  const summarizer = { available: true, summarize: async () => ((called += 1), { ok: true, text: 'x' }) }
+
+  const free = await pageFromCache(store, config, PROJ)
+  assert.equal(free.ok, true, 'a page was written from the compression that exists')
+  assert.equal(called, 0, 'no model call')
+  assert.ok(fs.existsSync(path.join(config.wiki.dir, 'projects', `${PROJ}.md`)), 'the page is on disk')
+
+  // And the paid path then also spends nothing: the page already exists and the
+  // compression behind it is reused.
+  const paid = await ensureProjectPage(store, config, summarizer, PROJ, { budget: 1 })
+  assert.equal(paid.compressedNow.length, 0, 'nothing was compressed')
+
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('no compression at all is reported as such, not as a page', async () => {
+  const { dir, config } = tempConfig()
+  const store = fakeStore([{ key: 'pi:a', harness: 'pi', id: 'a', cwd: 'C:/proj', turnCount: 40, updatedAt: 1 }], {
+    'pi:a': [turn('never compressed')],
+  })
+  const free = await pageFromCache(store, config, PROJ)
+  assert.equal(free.ok, false)
+  assert.match(free.reason, /no compression/)
   fs.rmSync(dir, { recursive: true, force: true })
 })

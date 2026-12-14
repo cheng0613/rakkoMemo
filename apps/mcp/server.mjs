@@ -246,10 +246,19 @@ const TOOLS = [
       // to remember to fill: an agent asking about a project it has never seen is the
       // exact moment the page is worth writing, and it is the only moment that can be
       // justified as spending the user's tokens.
-      const { ensureProjectPage } = await imp('src/on-demand.js')
+      const { ensureProjectPage, pageFromCache } = await imp('src/on-demand.js')
       const { Summarizer } = await imp('src/summarizer.js')
       const summarizer = new Summarizer(config)
       const budget = args.budget ?? (summarizer.available ? 1 : 0)
+
+      // Compressions that already exist cost nothing to render. Checked before asking for
+      // a budget: a project compressed by an earlier handoff has a page one write away,
+      // and telling the agent to pay for it would be wrong.
+      const free = await pageFromCache(store, config, args.project)
+      if (free.ok && fs.existsSync(file)) {
+        const page = fs.readFileSync(file, 'utf8')
+        return `${file}\n\n${pickSection(page, args.section)}`
+      }
 
       if (!summarizer.available) {
         return (
@@ -259,7 +268,8 @@ const TOOLS = [
       }
       if (budget === 0) {
         return (
-          `no page for project "${args.project}" yet. Call relay_wiki again with budget=1 to compress it now.\n` +
+          `no page for project "${args.project}" yet, and no compression on disk to build one from.\n` +
+          `Call relay_wiki again with budget=1 to compress it now.\n` +
           `Index:\n\n${wiki.index ?? '(empty)'}`
         )
       }

@@ -54,6 +54,40 @@ export function sessionsForSlug(store, slug, { limit = 3 } = {}) {
  *
  * Returns what happened, including the cost, so the caller can say so out loud.
  */
+/**
+ * Write a project page from compressions that already exist. Never calls a model.
+ *
+ * Kept separate from `ensureProjectPage` because the two are asked at different moments:
+ * this one is safe to run from an index render or a panel refresh, and the other is the
+ * deliberate purchase.
+ *
+ * Measured before it existed: `relay_wiki(project, budget: 0)` answered "call again with
+ * budget=1" for `rakkomemo`, which already had a compression on disk. The page was free
+ * and it asked for money instead.
+ */
+export async function pageFromCache(store, config, slug, { maxTurns = 400 } = {}) {
+  // Every session, not just the largest few: `sessionsForSlug` sorts by size, and the
+  // largest session of a busy project is often the one that has never been compressed.
+  // Measured on `rakkomemo`: its top three sessions had no cache and its fifth did, so a
+  // head-only check said "no compression on disk" while one sat there.
+  const sessions = sessionsForSlug(store, slug, { limit: Infinity })
+  const withCache = sessions
+    .map((session) => {
+      try {
+        return { session, cached: readCompressed(config, session, null, session.updatedAt ?? null) }
+      } catch {
+        return { session, cached: null }
+      }
+    })
+    .filter((row) => row.cached)
+
+  if (withCache.length === 0) return { ok: false, reason: 'no compression on disk' }
+
+  const lead = withCache[0]
+  await writeCachedPage(config, store, lead.session, lead.cached, { maxTurns })
+  return { ok: true, slug, sessions: withCache.length, compressedNow: [] }
+}
+
 export async function ensureProjectPage(store, config, summarizer, slug, { budget = 2, maxTurns = 400 } = {}) {
   const sessions = sessionsForSlug(store, slug)
   if (sessions.length === 0) {
