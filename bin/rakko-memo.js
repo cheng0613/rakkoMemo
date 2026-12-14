@@ -25,7 +25,7 @@ import { archiveFiles } from '../src/archive.js'
 import { planAutoDigest, runFreeTier } from '../src/auto-digest.js'
 import { displayTitle } from '../src/title.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from '../src/warm.js'
-import { readCompressed, writeCompressed, compressSession } from '../src/compress.js'
+import { readCompressed, writeCompressed, compressSession, buildOverview, compressCacheDir } from '../src/compress.js'
 import { discoverClients, correlate } from '../src/clients.js'
 import { contextRatio } from '../src/schema.js'
 import { STATE_LABELS } from '../src/status.js'
@@ -58,6 +58,8 @@ if (command === 'doctor') {
   await wiki(options)
 } else if (command === 'digest') {
   await digest(options)
+} else if (command === 'overview') {
+  await overviewCommand(options)
 } else if (command === 'archive') {
   archive(options)
 } else if (command === 'publish') {
@@ -700,6 +702,100 @@ async function writeCachedPage(store, session, cached, { maxTurns = 400 } = {}) 
     config,
     compression: { ...cached, compressedAt: cached.compressedAt ?? null },
   })
+}
+
+/**
+ * Fill in the overview for compressions that have parts but no join.
+ *
+ * This is the cheap half of `digest`. The expensive half - chunking and summarising a
+ * whole transcript - has already run; what failed is the single call that joins the
+ * parts. Measured on `cadence`: 11 parts, 340 turns, and `overview: empty response`, so
+ * a complete compression was missing the only section that lists what is unfinished.
+ *
+ * Recompressing to fix that would spend eleven model calls to replace one. This spends
+ * one, and it is the only way to get `## 未完成` onto a page whose session was already
+ * digested.
+ */
+async function overviewCommand(options = {}) {
+  const summarizer = new Summarizer(config)
+  if (!summarizer.available) {
+    console.error('no summarizer provider configured; nothing can be rebuilt')
+    process.exitCode = 1
+    return
+  }
+
+  const root = compressCacheDir(config)
+  const files = []
+  for (const harness of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+    const dir = path.join(root, harness)
+    if (!fs.statSync(dir).isDirectory()) continue
+    for (const f of fs.readdirSync(dir)) if (f.endsWith('.json')) files.push({ harness, file: path.join(dir, f) })
+  }
+
+  const only = options.harness ? String(options.harness) : null
+  const limit = Number(options.limit ?? Infinity)
+  let filled = 0
+  let skipped = 0
+  let failed = 0
+  const started = Date.now()
+
+  for (const { harness, file } of files) {
+    if (only && harness !== only) continue
+    if (filled >= limit) break
+    let cached
+    try {
+      cached = JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch {
+      failed += 1
+      continue
+    }
+    if (cached.overview) {
+      skipped += 1
+      continue
+    }
+    if ((cached.parts ?? []).length < 2) {
+      skipped += 1
+      continue
+    }
+    const id = cached.id ?? path.basename(file, '.json')
+    process.stdout.write(`overview  ${harness}:${id}  (${cached.parts.length} parts) ... `)
+    const built = await buildOverview(cached.parts, summarizer)
+    if (!built.ok) {
+      failed += 1
+      console.log(`FAILED: ${built.error}`)
+      continue
+    }
+    // Same temp-then-rename rule as writeCompressed: a crash mid-write must not leave a
+    // cache that parses and describes nothing.
+    const next = { ...cached, overview: built.overview, overviewFilledAt: new Date().toISOString() }
+    const tmp = `${file}.${process.pid}.tmp`
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(next), 'utf8')
+      fs.renameSync(tmp, file)
+      filled += 1
+      console.log(`ok (${built.overview.length} chars)`)
+    } catch (err) {
+      failed += 1
+      try {
+        fs.unlinkSync(tmp)
+      } catch {
+        /* nothing to clean */
+      }
+      console.log(`FAILED to write: ${err.message}`)
+    }
+  }
+
+  const minutes = ((Date.now() - started) / 60000).toFixed(1)
+  console.log('')
+  console.log(`filled    ${filled}`)
+  console.log(`skipped   ${skipped} (already had an overview)`)
+  console.log(`failed    ${failed}`)
+  console.log(`elapsed   ${minutes} min`)
+  if (filled > 0) {
+    console.log('')
+    console.log('Pages still hold their old summary until rewritten. Run `rakko-memo digest`,')
+    console.log('or let the live layer rewrite them.')
+  }
 }
 
 async function digest(opts) {

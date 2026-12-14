@@ -261,16 +261,11 @@ export async function compressSession({
   let overview = null
   const summarised = parts.filter((p) => p.text)
   if (summarised.length > 1 && summarizer?.available) {
-    const joined = summarised
-      .map((p) => `\n## 第 ${p.index + 1} 段（第 ${p.startTurn}–${p.endTurn} 轮）\n${p.text}`)
-      .join('\n')
-    try {
-      const result = await summarizer.summarize(joined, { system: OVERVIEW_SYSTEM + langLine })
-      if (result?.ok) overview = result.text
-      else failures.push(`overview: ${result?.error ?? 'failed'}`)
-    } catch (err) {
-      failures.push(`overview: ${err.message}`)
-    }
+    // One implementation, also callable later: the overview is the layer that carries
+    // `## 未完成`, and recovering a failed one must not mean recompressing the parts.
+    const built = await buildOverview(parts, summarizer, { language })
+    if (built.ok) overview = built.overview
+    else failures.push(`overview: ${built.error ?? 'failed'}`)
   }
 
   return {
@@ -283,6 +278,41 @@ export async function compressSession({
     totalTurns: turns.length,
     compressedChars: summarised.reduce((sum, p) => sum + (p.text?.length ?? 0), 0),
     originalChars: chunks.reduce((sum, c) => sum + c.chars, 0),
+  }
+}
+
+/**
+ * Build the overview for a compression whose parts already exist.
+ *
+ * `compressSession` writes the parts first and the overview second, and the second call
+ * is the one that fails: measured on `cadence`, eleven parts landed and the overview came
+ * back `juneyao-gateway: empty response`. The whole 342-turn session was ready except for
+ * the only layer that carries `## 未完成` - so the project page had no unfinished items
+ * even though the conversation was full of them.
+ *
+ * Recompressing to recover that would re-run eleven model calls to replace one. This
+ * runs the one call, against the parts already on disk, and keeps everything else.
+ *
+ * Returns `{ ok, overview?, error? }`; the caller decides whether to write it back.
+ */
+export async function buildOverview(parts, summarizer, { language } = {}) {
+  const summarised = (parts ?? []).filter((p) => p?.text)
+  if (summarised.length < 2) {
+    // One part is already a whole-session summary; an overview of it would be a summary
+    // of a summary, which is what `compressSession` skips too.
+    return { ok: false, error: 'fewer than two parts' }
+  }
+  if (!summarizer?.available) return { ok: false, error: 'no summarizer provider configured' }
+  const langLine = language ? `\nWrite in this language: ${language}` : ''
+  const joined = summarised
+    .map((p) => `\n## 第 ${p.index + 1} 段（第 ${p.startTurn}–${p.endTurn} 轮）\n${p.text}`)
+    .join('\n')
+  try {
+    const result = await summarizer.summarize(joined, { system: OVERVIEW_SYSTEM + langLine })
+    if (result?.ok && result.text) return { ok: true, overview: result.text }
+    return { ok: false, error: result?.error ?? 'empty response' }
+  } catch (err) {
+    return { ok: false, error: err.message }
   }
 }
 

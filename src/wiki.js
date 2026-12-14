@@ -607,10 +607,52 @@ function pickSummary(prior, incoming) {
   return b.length >= a.length ? b : a
 }
 
-/** The longer of two summaries. Ties keep the prior one, so a page does not churn. */
+/**
+ * Is this summary a stitched chunk list rather than a whole-session overview?
+ *
+ * `compressSession` writes two different things. An overview is the model's join of
+ * every part: `## 目标 / ## 脉络 / ## 已定决策 / ## 未完成 / ## 应忽略的内容`. When the
+ * overview step is skipped or fails, `flattenOverview` falls back to the parts, and a
+ * part is `## 本段内容 / ## 决策 / ## 失误与返工 / ## 离题内容 / ## 产物` - repeated once
+ * per chunk.
+ *
+ * The two are not interchangeable. Only the overview has `## 未完成`, which is one of
+ * the four things this memory layer exists to answer. And a chunk list is always the
+ * longer of the two - eleven parts of five sections beat one joined overview every
+ * time - so any rule that compares length alone will keep the chunk list forever.
+ */
+function isChunkList(summary) {
+  const text = String(summary ?? '')
+  if (!text) return false
+  const hasOverviewOnly = /^#{2,6}\s*(?:未完成|脉络)\s*$/m.test(text)
+  const chunkSections = (text.match(/^#{2,6}\s*本段内容\s*$/gm) || []).length
+  return !hasOverviewOnly && chunkSections > 0
+}
+
+/**
+ * Which of two summaries a page should keep.
+ *
+ * A whole-session overview beats a chunk list regardless of length. This was measured
+ * on `css-pilot-course-review`: three sessions had been digested, the page held 11,717
+ * characters of stitched parts, and the incoming overview was 11,177 - so the longer
+ * chunk list won, and the page's visible summary had no `## 未完成` section even though
+ * the compression on disk had one, and the overview had one.
+ *
+ * Chunk lists also carry a specific defect the overview does not: the same five
+ * headings appear ten or forty times in one page, so the section is unreadable as
+ * prose and no heading in it is the page's answer to the question.
+ *
+ * Within the same kind, the longer wins, and a tie keeps the prior one so a page does
+ * not churn when it is re-rendered from the same compression.
+ */
 function pickLonger(prior, incoming) {
   const a = String(prior ?? '').trim()
   const b = String(incoming ?? '').trim()
+  if (!a) return b
+  if (!b) return a
+  const aChunks = isChunkList(a)
+  const bChunks = isChunkList(b)
+  if (aChunks !== bChunks) return aChunks ? b : a
   return b.length > a.length ? b : a
 }
 
