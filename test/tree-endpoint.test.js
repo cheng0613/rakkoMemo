@@ -145,7 +145,7 @@ test('tools=0 drops tool output, which is most of the bulk', async () => {
       role: 'assistant',
       parts: [
         { kind: 'assistant', role: 'assistant', text: 'prose' },
-        { kind: 'tool_use', role: 'assistant', name: 'bash', text: 'ls' },
+        { kind: 'tool_call', role: 'assistant', name: 'bash', text: 'ls' },
         { kind: 'tool_result', role: 'tool', name: 'bash', text: 'a\nb' },
       ],
     },

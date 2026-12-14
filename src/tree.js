@@ -29,6 +29,16 @@ import { projectKey } from './project.js'
 export const BLOCK_TURNS = 50
 
 /**
+ * Part kinds that are a tool talking rather than a person.
+ *
+ * `tool_call`, not `tool_use`: schema.js normalises every harness to these names, and
+ * anthropic-style `tool_use` is only the input spelling. Measured across 60 sessions:
+ * 1,477 `tool_call`, 1,440 `tool_result`, 575 `assistant`. Filtering on `tool_use`
+ * matched nothing, so "工具输出已隐藏" was shown while every tool call was still there.
+ */
+export const TOOL_KINDS = new Set(['tool_call', 'tool_result', 'patch'])
+
+/**
  * A label for one block of turns.
  *
  * Says the turn range and nothing else. An earlier idea was to summarise the block with
@@ -194,7 +204,7 @@ export function sessionBlock(store, key, block = 0, { blockTurns = BLOCK_TURNS, 
   // from/to are 1-based and inclusive; the array is 0-based.
   for (let i = Math.max(0, range.from - 1); i < Math.min(all.length, range.to); i++) {
     for (const part of all[i].parts ?? []) {
-      if (!includeTools && (part.kind === 'tool_use' || part.kind === 'tool_result')) continue
+      if (!includeTools && TOOL_KINDS.has(part.kind)) continue
       messages.push({
         turn: i + 1,
         // `kind` carries the meaning; a renderer that colours by kind gets it right
@@ -225,7 +235,7 @@ export function sessionBlock(store, key, block = 0, { blockTurns = BLOCK_TURNS, 
     messages,
     counts: {
       messages: messages.length,
-      tools: messages.filter((m) => m.kind === 'tool_use' || m.kind === 'tool_result').length,
+      tools: messages.filter((m) => TOOL_KINDS.has(m.kind)).length,
     },
   }
 }

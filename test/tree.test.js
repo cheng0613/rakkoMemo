@@ -135,7 +135,7 @@ test('tool output is included by default and separable', () => {
       role: 'assistant',
       parts: [
         { kind: 'assistant', role: 'assistant', text: 'let me check' },
-        { kind: 'tool_use', role: 'assistant', name: 'bash', text: 'ls' },
+        { kind: 'tool_call', role: 'assistant', name: 'bash', text: 'ls' },
         { kind: 'tool_result', role: 'tool', name: 'bash', text: 'a\nb', error: true },
       ],
     },
@@ -196,4 +196,28 @@ test('the first screen can ask for projects only', () => {
 
   const full = treeFor(store)
   assert.equal(full.projects.find((p) => p.key === 'c:/proj').children.length, 2)
+})
+
+test('tool parts are recognised by their normalised kind', () => {
+  // Measured across 60 sessions on this machine: 1,477 `tool_call`, 1,440
+  // `tool_result`, 575 `assistant`. The first implementation filtered on `tool_use`,
+  // which is only the input spelling schema.js normalises FROM - so it matched nothing
+  // and the UI said "工具输出已隐藏" while every tool call was still on screen.
+  const turns = [
+    {
+      role: 'assistant',
+      parts: [
+        { kind: 'assistant', role: 'assistant', text: 'prose' },
+        { kind: 'tool_call', role: 'assistant', name: 'bash', text: 'ls' },
+        { kind: 'tool_result', role: 'tool', name: 'bash', text: 'a\nb' },
+        { kind: 'patch', role: 'assistant', text: 'diff' },
+      ],
+    },
+  ]
+  const store = fakeStore([session('a', 'C:/proj', 1)], { 'pi:a': turns })
+  const withTools = sessionBlock(store, 'pi:a', 0)
+  assert.equal(withTools.counts.tools, 3, 'tool_call, tool_result and patch all count')
+  const prose = sessionBlock(store, 'pi:a', 0, { includeTools: false })
+  assert.equal(prose.counts.messages, 1)
+  assert.equal(prose.messages[0].text, 'prose')
 })

@@ -14,6 +14,7 @@
       <span id="scan" class="muted"></span>
       <button id="mode" title="切换到批量转接">批量转接</button>
       <button id="lib-open" title="查看所有会话（含已归档）">会话库</button>
+      <button id="tree-open" title="按项目浏览完整会话原文">记忆树</button>
       <button id="refresh" title="重新扫描">刷新</button>
       <button id="settings-open" title="来源、目标能力、模型与存储">设置</button>
     </header>
@@ -72,6 +73,28 @@
       </div>
       <div id="lib-totals" class="lib-totals"></div>
       <div id="lib-rows" class="lib-rows"></div>
+    </section>
+
+    <!-- The memory tree: project -> session -> block of turns -> message.
+         A fourth view beside the panel, library and batch, because it answers a
+         fourth question - "what did this conversation actually say" - and it reads
+         the harness stores directly rather than the packet or the wiki. -->
+    <section id="tree" hidden>
+      <div class="tree-bar">
+        <button id="tree-back" hidden>← 项目</button>
+        <input id="tree-search" type="search" placeholder="筛选项目或会话" />
+        <label class="chk" title="工具输出占一次会话的大部分体积">
+          <input id="tree-tools" type="checkbox" /> 显示工具输出
+        </label>
+        <div class="spacer"></div>
+        <span id="tree-crumb" class="muted"></span>
+      </div>
+      <div class="tree-body">
+        <nav id="tree-nav" class="tree-nav" aria-label="记忆树"></nav>
+        <div id="tree-content" class="tree-content">
+          <p class="muted tree-hint">选一个项目，再选一个会话。原文按 50 轮一块载入。</p>
+        </div>
+      </div>
     </section>
 
     <!-- Batch transfer. Hidden until the mode button is pressed, because it
