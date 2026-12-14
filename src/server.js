@@ -24,6 +24,7 @@ import { archiveReport } from './archive-stats.js'
 import { groupByProject } from './projects.js'
 import { buildSelection } from './selection.js'
 import { publish, unpublish, publishedSessions, publishRoot } from './publish.js'
+import { livePages } from './live.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(HERE, '..')
@@ -37,8 +38,18 @@ const MIME = {
   '.svg': 'image/svg+xml',
 }
 
-export function createServer(store) {
-  return http.createServer(async (req, res) => {
+export function createServer(store, { live = true } = {}) {
+  // The panels reads, the store rescans, and the memory catches up - all on the server
+  // that is already running. Without this the wiki only advances when someone runs a
+  // command, which on this machine meant it did not advance at all.
+  //
+  // Opt-out is here for tests that drive the store directly and would see page writes
+  // they did not ask for.
+  let stopLive = null
+  if (live && store?.config && typeof store.on === 'function') {
+    stopLive = livePages(store, store.config)
+  }
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
 
     if (req.method !== 'GET' && !isWriteRoute(req)) {
@@ -400,6 +411,10 @@ export function createServer(store) {
       return send(res, 500, { error: err.message })
     }
   })
+  // Stop the live listener with the server, so a test that creates one does not leave a
+  // timer writing pages into the real wiki after it finishes.
+  if (stopLive) server.on('close', stopLive)
+  return server
 }
 
 /** The only endpoints allowed to change anything, and only outside harnesses. */

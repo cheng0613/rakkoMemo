@@ -250,11 +250,42 @@ const TOOLS = [
       const { redact } = await imp('src/redact.js')
       const wiki = readWiki(config)
       const file = path.join(wiki.root, 'projects', `${args.project}.md`)
-      if (!fs.existsSync(file)) return `no page for project "${args.project}". Create it with a handoff first.`
 
       const { text: safe, hits } = redact(String(args.text ?? ''))
       const heading = { decision: '已定决策', pending: '未完成', problem: '已知问题' }[args.kind]
       if (!heading) return `unknown kind: ${args.kind}`
+
+      // A note can create the page it lands on.
+      //
+      // It used to return "no page for project, create it with a handoff first" - which made
+      // the only write path depend on the handoff path, and the handoff path is the one that
+      // needs a session to hand off. An agent that had just made a decision, with no session
+      // to hand off, could not record it. That is the reason `relay_note` was never used:
+      // the memory layer's front door had a lock on it, and the key was a different feature.
+      //
+      // The page is written in the same shape `writeWiki` produces, so the two writers are
+      // interchangeable and a later digest merges into it rather than replacing it.
+      if (!fs.existsSync(file)) {
+        const now = new Date().toISOString()
+        const header = [
+          '---',
+          `project: ${args.project}`,
+          `slug: ${args.project}`,
+          `updated: ${now}`,
+          'source_harness: manual',
+          'source_session: note',
+          'page_turns: 0',
+          '---',
+          '',
+          `# ${args.project}`,
+          '',
+          '> 本页由 agent 通过 relay_note 写入，未经压缩或摘要。',
+          '> 记的是当时定下的事，不是代码现状；具体值以代码为准。',
+          '',
+        ].join('\n')
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, header, 'utf8')
+      }
 
       let page = fs.readFileSync(file, 'utf8')
       const line = `- ${safe}`

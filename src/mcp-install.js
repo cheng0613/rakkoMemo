@@ -50,6 +50,10 @@ export function configTargets(home = os.homedir()) {
     { agent: 'opencode', file: path.join(home, '.config', 'opencode', 'opencode.json'), shape: 'mcp' },
     { agent: 'codebuddy', file: path.join(home, '.codebuddy', 'mcp.json'), shape: 'mcpServers' },
     { agent: 'cursor', file: path.join(home, '.cursor', 'mcp.json'), shape: 'mcpServers' },
+    // Pi reads `~/.pi/agent/mcp.json` and uses the `mcpServers` shape, same as Claude.
+    // Measured from `pi mcp add`, which wrote `{"mcpServers": {}}` and named
+    // `.pi/mcp.json` (project scope) as the other location it looks in.
+    { agent: 'pi', file: path.join(home, '.pi', 'agent', 'mcp.json'), shape: 'mcpServers' },
   ]
 }
 
