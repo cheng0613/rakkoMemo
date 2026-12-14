@@ -140,6 +140,28 @@ export function planInstall(file, entry, { name = SERVER_NAME } = {}) {
 
 
 /**
+ * Reshape our entry into the one OpenCode's schema accepts.
+ *
+ * Its `McpLocalConfig` is not the Claude shape, and the differences are all silent:
+ *
+ *   command: ["node", "server.mjs"]    one array, not command + args
+ *   environment: {}                   not `env`
+ *   type: "local"                     required, or the entry is ignored
+ *
+ * Getting it wrong produced a config that parses, loads, and is discarded with a log
+ * line - `Ignoring MCP config entry without type` - so the tools simply did not exist.
+ * Measured: an agent asked to call `relay_status` answered "我没有 relay_status 这个工具",
+ * and `opencode mcp list` said "No MCP servers configured" while the file sat there
+ * looking correct.
+ *
+ * `enabled` is deliberately not written: the schema puts it on the remote config only.
+ */
+function opencodeEntry(entry) {
+  const command = [entry.command, ...(Array.isArray(entry.args) ? entry.args : [])]
+  return { type: 'local', command, environment: { ...(entry.env ?? {}) } }
+}
+
+/**
  * Is this the OpenCode shape?
  *
  * Its servers live at a top-level `mcp` whose entries need `type` and `enabled`; the
@@ -159,8 +181,7 @@ function keyPathIsOpencode(found) {
   //
   // Measured: `opencode models` failed outright after an install, with the config in
   // exactly the shape this function used to produce.
-  const desired =
-    keyPathIsOpencode(found) ? { type: 'local', enabled: true, ...entry } : entry
+  const desired = keyPathIsOpencode(found) ? opencodeEntry(entry) : entry
   if (existing && sameEntry(existing, desired)) {
     return { file, action: 'unchanged', reason: 'already installed' }
   }
@@ -170,12 +191,25 @@ function keyPathIsOpencode(found) {
   return { file, action: existing ? 'update' : 'install', parsed, reason: null }
 }
 
-/** Two entries are the same when the command and args match; env is ours to set. */
+/**
+ * Two entries are the same when they invoke the same thing.
+ *
+ * Both shapes are compared: our own `command` + `args`, and OpenCode's single
+ * `command` array. Reading only `args` would treat every OpenCode entry as unchanged
+ * after a fix to the shape itself - the install would report success and leave the
+ * broken file in place.
+ */
 function sameEntry(a, b) {
   if (!a || typeof a !== 'object') return false
-  if (a.command !== b.command) return false
-  const aa = Array.isArray(a.args) ? a.args : []
-  const bb = Array.isArray(b.args) ? b.args : []
+  // A shape difference is a difference. Without this the repair is a no-op: an entry
+  // carrying our `command` + `args` and one carrying OpenCode's single `command` array
+  // invoke the same binary, so a value-only comparison calls them equal and leaves the
+  // broken file in place.
+  if (Array.isArray(a.command) !== Array.isArray(b.command)) return false
+  if ((a.type ?? null) !== (b.type ?? null)) return false
+  const flatten = (e) => [e.command, ...(Array.isArray(e.args) ? e.args : [])].flat()
+  const aa = flatten(a)
+  const bb = flatten(b)
   if (aa.length !== bb.length) return false
   return aa.every((v, i) => v === bb[i])
 }

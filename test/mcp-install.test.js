@@ -57,22 +57,45 @@ test('an opencode-style config gets it under mcp, not mcpServers', () => {
   assert.equal(plan.parsed.mcpServers, undefined, 'must not invent the claude shape here')
 })
 
-test('an opencode entry carries the type and enabled keys its schema requires', () => {
-  // OpenCode validates its config and refuses to start on a server without these.
-  // Measured: after an install, `opencode models` died with
-  //   Configuration is invalid at ~/.config/opencode/opencode.json
-  //   Missing key mcp.rakko-memo.enabled
-  // The file was syntactically valid and semantically unusable - the agent was broken
-  // by installing the tool, which is worse than not installing it.
+test('an opencode entry uses its own shape: one command array and environment', () => {
+  // OpenCode's McpLocalConfig is not the Claude shape, and every difference fails
+  // silently. Measured: the file looked right and parsed, and the agent still had no
+  // tools - the log said `Ignoring MCP config entry without type`, and
+  // `opencode mcp list` reported "No MCP servers configured".
+  //
+  //   command: ["node", "server.mjs"]   one array, not command + args
+  //   environment: {}                  not env
+  //   type: "local"                    or the entry is discarded
   const home = tempHome()
   const file = path.join(home, 'opencode.json')
   writeJson(file, { $schema: 'https://opencode.ai/config.json', provider: {}, mcp: {} })
 
   const plan = planInstall(file, entry)
   const written = plan.parsed.mcp['rakko-memo']
-  assert.equal(written.type, 'local', 'opencode needs a transport type')
-  assert.equal(written.enabled, true, 'opencode needs an explicit enable')
-  assert.equal(written.command, entry.command, 'the command is untouched')
+
+  assert.equal(written.type, 'local')
+  assert.deepEqual(written.command, [entry.command, ...entry.args], 'one array, not command + args')
+  assert.equal(written.args, undefined, 'opencode has no args field')
+  assert.deepEqual(written.environment, {}, 'opencode spells env as environment')
+  assert.equal(written.env, undefined)
+  // The schema puts `enabled` on the remote config only; writing it here is noise.
+  assert.equal(written.enabled, undefined)
+})
+
+test('a broken opencode entry is repaired rather than reported unchanged', () => {
+  // The shape fix has to survive a re-install. Comparing only `args` would leave the
+  // old entry in place and report success, because its args already matched.
+  const home = tempHome()
+  const file = path.join(home, 'opencode.json')
+  writeJson(file, {
+    $schema: 'https://opencode.ai/config.json',
+    mcp: { 'rakko-memo': { command: entry.command, args: entry.args, env: {} } },
+  })
+
+  const plan = planInstall(file, entry)
+  assert.equal(plan.action, 'update', 'a wrongly-shaped entry must be rewritten')
+  assert.equal(plan.parsed.mcp['rakko-memo'].type, 'local')
+  assert.equal(plan.parsed.mcp['rakko-memo'].args, undefined)
 })
 
 test('the claude shape does not get opencode-only keys', () => {
