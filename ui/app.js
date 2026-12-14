@@ -144,7 +144,16 @@ async function poll() {
     }
     // Any readable harness is a valid target; tier C covers the ones with no
     // programmatic entry point.
-    state.targets = health.harnesses.filter((h) => h.ok).map((h) => h.id)
+    //
+    // Order by what the choice costs the user, not by scan order: a target that
+    // injects on its own is the reason this button exists, and leaving them mixed
+    // in with ones that require a paste meant the cheapest path was the hardest
+    // to find. Targets whose capability is unknown stay in the list - they are
+    // still valid - but they sort after the ones we can describe.
+    state.targets = health.harnesses
+      .filter((h) => h.ok)
+      .map((h) => h.id)
+      .sort((a, b) => rankTarget(a) - rankTarget(b) || a.localeCompare(b))
     $('scan').textContent = `扫描于 ${new Date(data.lastScanAt).toLocaleTimeString()}`
     // The settings button carries the failure count now that the source rows live
     // inside it. Without this, a harness that stopped parsing would be invisible
@@ -1282,7 +1291,6 @@ function renderHandoffBar(detail) {
   if (!ids.includes(detail.harness)) ids.push(detail.harness)
 
   for (const target of ids) {
-    const cap = state.caps[target]
     const option = document.createElement('option')
     option.value = target
     // Label the ones that need a human, so the choice is made before the
@@ -1294,9 +1302,7 @@ function renderHandoffBar(detail) {
     // automatic`, so missing information fell through to "自动": the one claim that
     // would make a user expect a session to appear on its own. Unknown has to read
     // as unknown.
-    if (!cap) option.textContent = `${target}（未知，按粘贴处理）`
-    else if (!cap.auto) option.textContent = `${target}（需手动粘贴）`
-    else option.textContent = `${target}（自动）`
+    option.textContent = targetLabel(target)
     select.append(option)
   }
 
@@ -1631,7 +1637,9 @@ function renderTray() {
     for (const id of state.targets) {
       const option = document.createElement('option')
       option.value = id
-      option.textContent = id
+      // Same label as the handoff bar: one answer to "can this one take it
+      // by itself", wherever the question is asked.
+      option.textContent = targetLabel(id)
       targetSel.append(option)
     }
   }
@@ -2317,10 +2325,30 @@ function renderBatch() {
   if (target.options.length === 0) {
     target.replaceChildren(
       ...(state.targets.length ? state.targets : ['opencode']).map((h) =>
-        Object.assign(document.createElement('option'), { value: h, textContent: h }),
+        Object.assign(document.createElement('option'), { value: h, textContent: targetLabel(h) }),
       ),
     )
   }
+}
+
+/** How a target reads in a dropdown, identical wherever it is built. */
+function targetLabel(id) {
+  const cap = state.caps[id]
+  // An unknown capability is NOT "automatic". `cap` is undefined for a harness
+  // that has no entry in `targetCapabilities` - codebuddy, on this machine. The
+  // old label read `cap && !cap.auto ? manual : automatic`, so missing
+  // information fell through to "自动": the one claim that would make a user
+  // expect a session to appear on its own. Unknown has to read as unknown.
+  if (!cap) return `${id}（未知，按粘贴处理）`
+  if (!cap.auto) return `${id}（需手动粘贴）`
+  return `${id}（自动）`
+}
+
+/** 0 = injects by itself, 1 = needs a paste, 2 = capability unknown. */
+function rankTarget(id) {
+  const cap = state.caps[id]
+  if (!cap) return 2
+  return cap.auto ? 0 : 1
 }
 
 async function runBatch() {
