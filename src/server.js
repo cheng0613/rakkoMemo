@@ -18,6 +18,7 @@ import { compressSession, readCompressed, writeCompressed } from './compress.js'
 import { buildProjectBrief, overviewSource } from './aggregate.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
 import { projectFacts } from './wiki.js'
+import { readProjectPage, listProjectPages } from './project-page.js'
 import { readSessionPage } from './session-page.js'
 import { transcriptPath, readArchive } from './archive.js'
 import { sessionView, sessionViews, summariseViews, archivedOnly } from './session-view.js'
@@ -119,10 +120,28 @@ export function createServer(store, { live = true } = {}) {
         }
         case '/api/projects':
           // Grouping, which costs nothing: one pass over objects already in memory.
+          //
+          // `pages` is the wiki's own count per project - open items, decisions, the
+          // first open item. It reads the page files, so it is only fetched when the
+          // project list is asked for, and a project with no page is reported as
+          // having none rather than as having zero of everything.
           return send(res, 200, {
             lastScanAt: store.lastScanAt,
             projects: groupByProject(store.list()),
+            pages: listProjectPages(store.config),
           })
+        case '/api/project': {
+          // One project page, parsed for the panel. Read-only: it reads the file the
+          // wiki wrote and never calls a model or writes anything.
+          const cwd = url.searchParams.get('cwd')
+          if (!cwd) return send(res, 400, { error: 'missing cwd' })
+          const page = readProjectPage(cwd, store.config)
+          // 404 rather than an empty page: "no page has been written for this project"
+          // and "the page says nothing" are different answers, and the screen says
+          // which one it is.
+          if (!page) return send(res, 404, { error: 'no page for this project' })
+          return send(res, 200, { page })
+        }
         case '/api/session': {
           const key = url.searchParams.get('key')
           if (!key) return send(res, 400, { error: 'missing key' })
@@ -705,6 +724,11 @@ export async function sendSelection(store, body) {
     tier: result.tier ?? null,
     manual: Boolean(result.manual),
     file: result.file ?? null,
+    // What the target actually said back, when it said anything. The receipt shows
+    // it because "已注入" and "对方已经接手并回了话" are different claims.
+    sessionId: result.sessionId ?? null,
+    replied: Boolean(result.replied),
+    output: result.output ?? null,
     chars: markdown.length,
     picks: picks.length,
     detail: result.detail ?? null,

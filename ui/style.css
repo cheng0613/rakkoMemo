@@ -945,3 +945,240 @@ body.desktop header::after {
   color: var(--ok); font-size: 12px;
 }
 #tree-pick:disabled { opacity: 0.55; cursor: default; }
+
+/* ============================================================ 项目页 · 交给 · 回执
+ *
+ * Everything below belongs to the screens the design sketch added on top of the
+ * original dark panel: the project page, the "交给" dialog and the receipt. They
+ * use the light palette the sketch was drawn in, with a dark counterpart so the
+ * theme switch means something. Nothing here changes a rule above it.
+ */
+
+:root {
+  --p-bg: #faf8f4;
+  --p-sf: #ffffff;
+  --p-sf2: #f4f1ea;
+  --p-ln: #e6e1d6;
+  --p-ln2: #d5cdbe;
+  --p-ink: #1c1a17;
+  --p-ink2: #4b4740;
+  --p-ink3: #7b756a;
+  --p-ink4: #a8a196;
+  --p-ac: #2c6b57;
+  --p-ac2: #e6f0eb;
+  --p-warn: #8c5810;
+  --p-warn2: #f8f0e0;
+  --p-bad: #a03830;
+  --p-bad2: #f9ecea;
+  --serif: 'Songti SC', 'Noto Serif SC', Georgia, serif;
+}
+
+[data-theme='dark'] {
+  --p-bg: #141412;
+  --p-sf: #1c1c19;
+  --p-sf2: #242420;
+  --p-ln: #2e2e28;
+  --p-ln2: #3c3b33;
+  --p-ink: #ebe8e0;
+  --p-ink2: #b7b2a7;
+  --p-ink3: #8a8479;
+  --p-ink4: #69645b;
+  --p-ac: #6fb39a;
+  --p-ac2: #20302a;
+  --p-warn: #d9a35c;
+  --p-warn2: #2d261b;
+  --p-bad: #d97b70;
+  --p-bad2: #2e2321;
+}
+
+/* In light mode the whole app takes the sketch's palette, so the panel and the
+   project page are one surface rather than two themes side by side. */
+html[data-theme='light'] body { background: var(--p-bg); color: var(--p-ink); }
+html[data-theme='light'] header { background: var(--p-sf); border-bottom-color: var(--p-ln); }
+html[data-theme='light'] header h1 { color: var(--p-ink); }
+html[data-theme='light'] .sub,
+html[data-theme='light'] .muted { color: var(--p-ink3); }
+html[data-theme='light'] aside { background: var(--p-sf); border-right-color: var(--p-ln); }
+html[data-theme='light'] #sessions li { border-bottom-color: var(--p-ln); }
+html[data-theme='light'] #sessions li:hover { background: var(--p-sf2); }
+html[data-theme='light'] #sessions li.sel { background: var(--p-ac2); box-shadow: inset 2px 0 0 var(--p-ac); }
+html[data-theme='light'] #detail { background: var(--p-bg); }
+html[data-theme='light'] button,
+html[data-theme='light'] .tag,
+html[data-theme='light'] .badge {
+  background: var(--p-sf);
+  color: var(--p-ink2);
+  border-color: var(--p-ln);
+}
+html[data-theme='light'] .tag.on,
+html[data-theme='light'] button.primary { color: var(--p-ac); border-color: var(--p-ac); }
+html[data-theme='light'] .title { color: var(--p-ink); }
+html[data-theme='light'] .row2,
+html[data-theme='light'] .preview { color: var(--p-ink3); }
+html[data-theme='light'] .welcome h2,
+html[data-theme='light'] .welcome-lead { color: var(--p-ink2); }
+html[data-theme='light'] .welcome-card { background: var(--p-sf); border-color: var(--p-ln); }
+
+/* Sidebar row additions: what the wiki page says about the project. */
+.project-now {
+  margin-top: 2px; font-size: 11.5px; color: var(--p-ink3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.chip {
+  font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
+  background: var(--p-sf2); color: var(--p-ink3); font-weight: 600;
+}
+.chip.open { background: var(--p-warn2); color: var(--p-warn); }
+.chip.gone { background: var(--p-bad2); color: var(--p-bad); }
+
+/* The project page. A status card, not a session template: open items first,
+   decisions second, the sessions that made it last. */
+#detail > .page { max-width: 780px; margin: 0 auto; padding: 22px 26px 60px; }
+.page .crumb {
+  font-size: 11.5px; color: var(--p-ink4);
+  display: flex; gap: 6px; align-items: center; margin-bottom: 10px;
+}
+.page .crumb a { color: var(--p-ink3); cursor: pointer; }
+.page .crumb a:hover { color: var(--p-ink); }
+.page h1 {
+  font-family: var(--serif); font-size: 24px; line-height: 1.3;
+  margin: 0 0 6px; font-weight: 700; letter-spacing: -0.015em; color: var(--p-ink);
+}
+.page .lead { font-size: 14.5px; color: var(--p-ink2); margin: 0 0 14px; line-height: 1.65; }
+.page .meta {
+  display: flex; gap: 8px; flex-wrap: wrap; font-size: 11.5px;
+  color: var(--p-ink4); margin-bottom: 22px; align-items: center;
+}
+.page .meta .kv b { color: var(--p-ink2); font-weight: 560; }
+.page-warn {
+  border: 1px solid var(--p-ln); background: var(--p-warn2); color: var(--p-warn);
+  border-radius: 7px; padding: 8px 12px; font-size: 12.5px; margin-bottom: 14px;
+}
+.sect { margin: 0 0 26px; }
+.sect-h { display: flex; align-items: baseline; gap: 8px; margin-bottom: 9px; }
+.sect-h h2 {
+  font-size: 12px; letter-spacing: 0.09em; text-transform: uppercase;
+  color: var(--p-ink4); font-weight: 650; margin: 0;
+}
+.sect-h .c { font-size: 11px; color: var(--p-ink4); font-variant-numeric: tabular-nums; }
+.sect-h .act { margin-left: auto; font-size: 11.5px; color: var(--p-ink3); cursor: pointer; }
+.sect-h .act:hover { color: var(--p-ink); }
+
+.now-card {
+  border: 1px solid var(--p-ln); background: var(--p-sf);
+  border-radius: 10px; padding: 14px 16px;
+}
+.now-card p { margin: 0; font-size: 13.5px; color: var(--p-ink2); line-height: 1.65; }
+.now-card p + p { margin-top: 8px; }
+
+ol.todo, ul.dec { list-style: none; margin: 0; padding: 0; }
+ol.todo li, ul.dec li {
+  display: flex; gap: 10px; padding: 9px 2px;
+  border-top: 1px solid var(--p-ln); align-items: baseline;
+}
+ol.todo li:first-child, ul.dec li:first-child { border-top: 0; }
+.item-t { flex: 1; font-size: 13px; color: var(--p-ink2); line-height: 1.6; min-width: 0; }
+.item-t code { font-family: var(--mono); font-size: 11.5px; background: var(--p-sf2); padding: 1px 4px; border-radius: 3px; }
+.item-t strong { color: var(--p-ink); font-weight: 600; }
+/* Provenance is a coordinate, not decoration: it is how a claim gets checked. */
+.prov {
+  flex: none; font-size: 11px; color: var(--p-ink4);
+  font-family: var(--mono); white-space: nowrap;
+}
+ul.tl { list-style: none; margin: 0; padding: 0; }
+ul.tl li {
+  display: flex; gap: 10px; align-items: baseline;
+  padding: 8px 2px; border-top: 1px solid var(--p-ln);
+}
+ul.tl li:first-child { border-top: 0; }
+ul.tl .t { flex: 1; min-width: 0; font-size: 13px; color: var(--p-ink2); }
+ul.tl .r { font-size: 11px; color: var(--p-ink4); font-variant-numeric: tabular-nums; white-space: nowrap; }
+button.link {
+  flex: none; padding: 2px 8px; font: inherit; font-size: 11.5px;
+  background: none; border: 1px solid var(--p-ln); border-radius: 5px;
+  color: var(--p-ink3); cursor: pointer;
+}
+button.link:hover { color: var(--p-ac); border-color: var(--p-ac); }
+.page-foot { font-size: 11px; color: var(--p-ink4); font-family: var(--mono); word-break: break-all; }
+
+/* "交给" and the receipt share one dialog. An overlay rather than a panel,
+   because both are a single decision that has to be finished or abandoned. */
+.overlay {
+  position: fixed; inset: 0; z-index: 70;
+  display: flex; align-items: flex-start; justify-content: center;
+  overflow: auto; padding: 40px 20px;
+  background: color-mix(in srgb, var(--p-bg) 86%, transparent);
+}
+.give-intro {
+  max-width: 560px; font-size: 12.5px; color: var(--p-ink4);
+  line-height: 1.6; margin: 0 0 16px;
+}
+.dlg {
+  width: 560px; max-width: 100%;
+  background: var(--p-sf); border: 1px solid var(--p-ln); border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 20px 50px -24px rgba(0, 0, 0, 0.25);
+}
+.dlg-h { padding: 16px 18px 10px; border-bottom: 1px solid var(--p-ln); }
+.dlg-h h3 { margin: 0 0 3px; font-size: 15px; color: var(--p-ink); }
+.dlg-h p { margin: 0; font-size: 12px; color: var(--p-ink3); }
+.dlg-b { padding: 14px 18px; }
+.dlg-f {
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px 18px; border-top: 1px solid var(--p-ln);
+}
+.dlg-facts { font-size: 11.5px; color: var(--p-ink4); }
+.dlg-f button {
+  padding: 6px 14px; font: inherit; font-size: 12.5px;
+  background: var(--p-sf); color: var(--p-ink2);
+  border: 1px solid var(--p-ln); border-radius: 7px; cursor: pointer;
+}
+.dlg-f button.primary { background: var(--p-ac); color: #fff; border-color: var(--p-ac); font-weight: 600; }
+.dlg-f button:disabled { opacity: 0.55; cursor: default; }
+
+.lbl { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--p-ink4); margin: 0 0 8px; }
+.opt {
+  display: flex; gap: 10px; padding: 9px 11px; margin-bottom: 6px;
+  border: 1px solid var(--p-ln); border-radius: 8px; cursor: pointer;
+}
+.opt:hover { background: var(--p-sf2); }
+.opt.on { border-color: var(--p-ac); background: var(--p-ac2); }
+.opt .t { flex: 1; min-width: 0; }
+.opt b { display: block; font-size: 13px; color: var(--p-ink); font-weight: 600; }
+.opt span:not(.cap) { display: block; margin-top: 2px; font-size: 11.5px; color: var(--p-ink3); line-height: 1.5; }
+.cap {
+  margin-left: 6px; font-size: 10.5px; font-weight: 600;
+  padding: 1px 6px; border-radius: 4px;
+  background: var(--p-sf2); color: var(--p-ink3);
+}
+.cap.auto { background: var(--p-ac2); color: var(--p-ac); }
+.cap.man { background: var(--p-warn2); color: var(--p-warn); }
+.cap.unknown { background: var(--p-bad2); color: var(--p-bad); }
+
+.manifest { border: 1px solid var(--p-ln); border-radius: 8px; overflow: hidden; }
+.mi {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 7px 11px; border-top: 1px solid var(--p-ln); font-size: 12px;
+}
+.mi:first-child { border-top: 0; }
+.mi b { flex: none; font-weight: 600; color: var(--p-ink); }
+.mi span { flex: 1; min-width: 0; color: var(--p-ink3); }
+.mi i {
+  flex: none; font-style: normal; font-size: 10.5px; color: var(--p-ink4);
+  border: 1px solid var(--p-ln); border-radius: 4px; padding: 0 5px;
+}
+.mi.omit b, .mi.omit span { color: var(--p-ink4); }
+.hint { font-size: 11.5px; color: var(--p-ink4); margin: 8px 0 0; line-height: 1.55; }
+.warnbox {
+  margin-top: 10px; padding: 8px 11px; font-size: 12px; line-height: 1.55;
+  border: 1px solid var(--p-warn); background: var(--p-warn2); color: var(--p-warn);
+  border-radius: 7px;
+}
+
+.rc-facts { border: 1px solid var(--p-ln); border-radius: 8px; overflow: hidden; }
+.rc-f { display: flex; gap: 10px; padding: 7px 11px; border-top: 1px solid var(--p-ln); font-size: 12px; }
+.rc-f:first-child { border-top: 0; }
+.rc-f .k { flex: 0 0 72px; color: var(--p-ink4); }
+.rc-f .v { flex: 1; min-width: 0; color: var(--p-ink2); word-break: break-all; font-family: var(--mono); font-size: 11.5px; }
+.next { margin-top: 12px; }
+.next b { display: block; font-size: 12px; color: var(--p-ink); margin-bottom: 3px; }
+.next p { margin: 0; font-size: 12.5px; color: var(--p-ink2); line-height: 1.6; }

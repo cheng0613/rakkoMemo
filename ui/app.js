@@ -50,6 +50,17 @@ const state = {
   // for a status and where the cost lives.
   projects: [],
   projectsLoadedAt: null,
+  // What the wiki page says about each project, keyed by the same key the project
+  // list groups by. Loaded with the project list because it is a few small files,
+  // and a row that only says "21 个会话" makes the reader open it to find out what
+  // the project is even about.
+  pages: new Map(),
+  // The open project's page, as parsed by /api/project. Null until it arrives, and
+  // null for a project with no page - which the screen says rather than showing an
+  // empty page.
+  projectPage: null,
+  projectPageKey: null,
+  projectPageError: null,
   // null shows the project list; a project key shows that project's sessions.
   openProject: null,
   // Sessions of the open project, with the total so the list can say "50 of 84"
@@ -304,6 +315,17 @@ function renderProjects() {
     }
     li.append(row1)
 
+    // What the wiki page says about it, when there is one. Counts come from the page
+    // file, so they are what the page says rather than a second opinion.
+    const page = state.pages.get(project.key)
+    if (page) {
+      const now = div('project-now')
+      // Rendered, not set as text: the page writes `code` and **bold**, and a row
+      // showing literal asterisks reads as broken rather than as a quotation.
+      inlineMarkdown(now, page.next ?? '页面没有记下未完成的事')
+      li.append(now)
+    }
+
     const row2 = div('row2')
     const meta = span('harness')
     meta.textContent = `${project.sessions} 个会话`
@@ -311,6 +333,27 @@ function renderProjects() {
     if (project.turns > 0) row2.append(text(`${project.turns.toLocaleString()} 轮`))
     if (project.ageDays !== null) {
       row2.append(text(project.ageDays === 0 ? '今天' : `${project.ageDays} 天前`))
+    }
+    if (page) {
+      const open = span('chip open')
+      open.textContent = `${page.open} 项未完成`
+      open.title = '来自该项目的 wiki 页面'
+      row2.append(open)
+      const dec = span('chip')
+      dec.textContent = `${page.decisions} 条决策`
+      row2.append(dec)
+      if (page.cwdMissing) {
+        const gone = span('chip gone')
+        gone.textContent = '目录已不存在'
+        row2.append(gone)
+      }
+    } else if (state.projectsLoadedAt) {
+      // Said rather than left blank: a project with no page is one nothing has been
+      // handed off from, which is a different thing from a project with nothing open.
+      const none = span('chip')
+      none.textContent = '还没有项目页'
+      none.title = '把它的会话交给一个 Agent 之后，这里会出现项目页'
+      row2.append(none)
     }
     li.append(row2)
 
@@ -328,15 +371,26 @@ function renderProjects() {
  */
 async function openProject(key) {
   state.openProject = key
+  // Opening a project shows the project, not whatever session was open before: the
+  // reader asked "where does this project stand", and a stale transcript on the right
+  // would answer a different question.
+  state.selected = null
   state.projectSessions = []
   state.projectTotal = 0
   state.listFilter = null
+  state.projectPage = null
+  state.projectPageError = null
+  state.projectPageKey = key
   renderProjects()
   buildFilters()
   const li = document.createElement('li')
   li.className = 'muted'
   li.textContent = '正在读取会话…'
   $('sessions').replaceChildren(li)
+  // The project page is what the right-hand pane shows while the list loads, so it
+  // starts now rather than after the sessions: it is one small file.
+  loadProjectPage(key)
+  renderProjectPage()
 
   try {
     const data = await getJson(`/api/sessions?cwd=${encodeURIComponent(key)}&limit=50`)
@@ -390,12 +444,14 @@ function closeProject() {
   state.projectSessions = []
   state.projectTotal = 0
   state.listFilter = null
+  state.projectPage = null
+  state.projectPageKey = null
+  state.projectPageError = null
   renderProjects()
   buildFilters()
-  if (state.selected) {
-    // The detail pane stays on the session the reader was looking at; going back a
-    // level should not also close what they were reading.
-  }
+  // The right pane held the project page; going back a level puts the project list's
+  // own summary back rather than leaving another project's page on screen.
+  renderWelcome()
 }
 
 /**
@@ -410,6 +466,7 @@ async function loadProjects() {
     const data = await getJson('/api/projects')
     const had = (state.projects || []).length
     state.projects = data.projects || []
+    state.pages = new Map((data.pages || []).map((p) => [p.key, p]))
     state.projectsLoadedAt = Date.now()
     if (state.openProject === null) {
       renderProjects()
@@ -421,6 +478,31 @@ async function loadProjects() {
     state.projects = []
     renderProjects()
   }
+}
+
+/**
+ * Read one project's wiki page.
+ *
+ * Three outcomes are kept apart, because they mean different things and one
+ * "unavailable" would hide which: the page exists and is shown; no page has been
+ * written for this project yet; or the request failed.
+ */
+async function loadProjectPage(key) {
+  const asked = key
+  try {
+    const { page } = await getJson(`/api/project?cwd=${encodeURIComponent(key)}`)
+    // The reader may have opened another project while this was in flight.
+    if (state.projectPageKey !== asked) return
+    state.projectPage = page
+    state.projectPageError = null
+  } catch (err) {
+    if (state.projectPageKey !== asked) return
+    state.projectPage = null
+    state.projectPageError = /^404/.test(String(err.message)) ? 'none' : String(err.message)
+  }
+  // Only repaint the pane if it is still showing the project rather than a session
+  // the reader opened in the meantime.
+  if (!state.selected) renderProjectPage()
 }
 
 function renderSessions() {
@@ -651,6 +733,230 @@ function renderSessions() {
   }
 
   el.replaceChildren(...head, ...items)
+}
+
+/**
+ * One decision or pending item, with the provenance the page wrote for it.
+ *
+ * The provenance is rendered as a coordinate the reader can act on - `cindy:0c26… ·
+ * 第 247 轮` - because "第 5 段" cannot be looked up: `relay_archive` takes a turn,
+ * not a segment. When the page only names a segment, that is what is shown, and the
+ * tooltip says a segment is not a turn.
+ */
+function renderItem(item, { numbered = false } = {}) {
+  const li = document.createElement('li')
+  const body = div('item-t')
+  inlineMarkdown(body, item.text)
+  li.append(body)
+  const prov = []
+  if (item.session) prov.push(item.session)
+  if (item.turn !== null && item.turn !== undefined) prov.push(`第 ${item.turn} 轮`)
+  else if (item.block) prov.push(`第 ${item.block} 段`)
+  if (item.at) prov.push(new Date(item.at).toLocaleDateString('zh-CN'))
+  if (prov.length > 0) {
+    const where = span('prov')
+    where.textContent = prov.join(' · ')
+    if (item.turn === null && item.block) {
+      where.title = '页面上写的是「第 N 段」，不是轮次；查原文要用该会话的分段目录换算'
+    }
+    li.append(where)
+  }
+  if (numbered) li.classList.add('todo-item')
+  return li
+}
+
+/** `code` and **bold** only - the same grammar the page renderer uses. */
+function inlineMarkdown(parent, raw) {
+  const pattern = /(`[^`]+`)|(\*\*[^*]+\*\*)/g
+  let last = 0
+  let match
+  while ((match = pattern.exec(String(raw)))) {
+    if (match.index > last) parent.append(text(String(raw).slice(last, match.index)))
+    if (match[1]) {
+      const code = document.createElement('code')
+      code.textContent = match[1].slice(1, -1)
+      parent.append(code)
+    } else {
+      const strong = document.createElement('strong')
+      strong.textContent = match[2].slice(2, -2)
+      parent.append(strong)
+    }
+    last = match.index + match[0].length
+  }
+  if (last < String(raw).length) parent.append(text(String(raw).slice(last)))
+}
+
+function sectionHead(title, count, action = null) {
+  const head = div('sect-h')
+  const h = document.createElement('h2')
+  h.textContent = title
+  head.append(h)
+  if (count !== null) {
+    const c = span('c')
+    c.textContent = count
+    head.append(c)
+  }
+  if (action) head.append(action)
+  return head
+}
+
+/**
+ * The project page: what this project is doing, what is open, what was decided.
+ *
+ * The design called it a status card, and the reason is worth keeping: this is the
+ * page a reader opens to answer "where does this project stand", so it leads with
+ * the open items rather than with history. A session page is a narrative and is read
+ * once; this is state and is read every time.
+ *
+ * Every line comes from the page file. A section the page does not have says so -
+ * it is not filled with a plausible sentence, which is the failure this project has
+ * already paid for once.
+ */
+function renderProjectPage() {
+  const el = $('detail')
+  el.classList.remove('map-mode')
+  const page = div('page')
+  const project = (state.projects || []).find((p) => p.key === state.openProject)
+
+  const crumb = div('crumb')
+  const back = document.createElement('a')
+  back.textContent = '项目'
+  back.onclick = () => closeProject()
+  crumb.append(back, text('/'), text(project?.name ?? state.openProject ?? ''))
+  page.append(crumb)
+
+  const h1 = document.createElement('h1')
+  h1.textContent = project?.name ?? state.openProject ?? '项目'
+  page.append(h1)
+
+  if (state.projectPageError === 'none' || (!state.projectPage && state.projectsLoadedAt && !state.projectPageKey)) {
+    const empty = div('now-card')
+    const p = document.createElement('p')
+    p.textContent = '这个项目还没有项目页。'
+    const why = document.createElement('p')
+    why.className = 'muted'
+    why.textContent =
+      '项目页在会话被交给一个 Agent 时生成：归档原文、压缩、写成 wiki 页并合并到项目。没有交接过，就没有项目页。'
+    empty.append(p, why)
+    page.append(empty)
+    el.replaceChildren(page)
+    return
+  }
+  if (state.projectPageError) {
+    page.append(pad(`读不到项目页: ${state.projectPageError}`))
+    el.replaceChildren(page)
+    return
+  }
+  if (!state.projectPage) {
+    el.replaceChildren(pad('读取项目页…'))
+    return
+  }
+
+  const data = state.projectPage
+
+  if (data.stale) {
+    const warn = div('page-warn')
+    warn.textContent = '这一页记的是会话里讨论过、定过的事，不是代码现状。具体数值一律以代码为准。'
+    page.append(warn)
+  }
+
+  if (data.goal) {
+    const lead = document.createElement('p')
+    lead.className = 'lead'
+    inlineMarkdown(lead, data.goal)
+    page.append(lead)
+  }
+
+  const meta = div('meta')
+  const kv = (label, value) => {
+    const s = span('kv')
+    const b = document.createElement('b')
+    b.textContent = value
+    s.append(text(`${label} `), b)
+    return s
+  }
+  if (project) {
+    if (project.ageDays !== null) meta.append(kv('最后活动', project.ageDays === 0 ? '今天' : `${project.ageDays} 天前`))
+    meta.append(kv('', `${project.turns.toLocaleString()} 轮`))
+    meta.append(kv('', `${project.sessions} 个会话`))
+  }
+  if (data.updatedAt) meta.append(kv('页面更新于', new Date(data.updatedAt).toLocaleDateString('zh-CN')))
+  page.append(meta)
+
+  // 接下来做什么 - first, because it is the question the page exists to answer.
+  const open = div('sect')
+  open.append(sectionHead('接下来做什么', `${data.pending.length} 项`))
+  if (data.pending.length === 0) {
+    open.append(pad('页面上没有记下未完成的事。'))
+  } else {
+    const ol = document.createElement('ol')
+    ol.className = 'todo'
+    for (const item of data.pending) ol.append(renderItem(item, { numbered: true }))
+    open.append(ol)
+  }
+  page.append(open)
+
+  const dec = div('sect')
+  const toTree = document.createElement('span')
+  toTree.className = 'act'
+  toTree.textContent = '去记忆树挑原文 →'
+  toTree.onclick = () => setTreeOpen(true)
+  dec.append(sectionHead('已定决策', `${data.decisions.length} 条`, toTree))
+  if (data.decisions.length === 0) {
+    dec.append(pad('页面上没有记下决策。'))
+  } else {
+    const ul = document.createElement('ul')
+    ul.className = 'dec'
+    for (const item of data.decisions) ul.append(renderItem(item))
+    dec.append(ul)
+  }
+  page.append(dec)
+
+  if (data.ignored.length > 0) {
+    const ig = div('sect')
+    ig.append(sectionHead('应忽略的内容', `${data.ignored.length} 条`))
+    const ul = document.createElement('ul')
+    ul.className = 'dec'
+    for (const item of data.ignored) ul.append(renderItem(item))
+    ig.append(ul)
+    page.append(ig)
+  }
+
+  // The sessions that made this page. Clicking one opens its own page, which is the
+  // narrative of that one conversation.
+  const tl = div('sect')
+  tl.append(sectionHead('会话时间线', `${data.sessionPages.length} 个`))
+  if (data.sessionPages.length === 0) {
+    tl.append(pad('页面上没有列出会话页。'))
+  } else {
+    const ul = document.createElement('ul')
+    ul.className = 'tl'
+    for (const s of data.sessionPages) {
+      const li = document.createElement('li')
+      const t = span('t')
+      t.textContent = s.title
+      const r = span('r')
+      r.textContent = s.turns ? `${s.turns} 轮` : s.key
+      const open2 = document.createElement('button')
+      open2.className = 'link'
+      open2.textContent = '会话页'
+      open2.onclick = () => {
+        state.detailView = 'page'
+        select(s.key)
+      }
+      li.append(t, r, open2)
+      ul.append(li)
+    }
+    tl.append(ul)
+  }
+  page.append(tl)
+
+  const foot = div('page-foot')
+  foot.textContent = data.file
+  page.append(foot)
+
+  el.replaceChildren(page)
+  el.scrollTop = 0
 }
 
 async function select(key) {
@@ -2107,6 +2413,10 @@ loadProjects().then(() => {
 })
 renderWelcome()
 poll()
+// A `#project=` link opens a project whose row does not exist yet: the list it has to
+// select is still loading. So the hash is honoured again once the list has arrived,
+// and opening the same project twice is harmless.
+loadProjects().then(() => honorHash())
 // Poll on a timer that cannot overlap itself.
 //
 // `setInterval` would fire again after 4 s whether or not the previous poll had
@@ -2937,9 +3247,45 @@ function honorHash() {
     if (view) state.detailView = view
     select(key)
   }
+  // `#project=<cwd>` opens one project's page. It is how the project screen is
+  // linked and screenshotted without synthesising a click, and it makes "this page
+  // rendered wrong" a URL somebody else can open.
+  const project = params.get('project')
+  if (project) openProject(project)
 }
 window.addEventListener('hashchange', honorHash)
 honorHash()
+
+/* ---------------------------------------------------------------- theme */
+
+const THEME_KEY = 'rakko-memo-theme'
+
+/**
+ * Light or dark, remembered.
+ *
+ * The default is light because the project page is long-form reading and the design
+ * was drawn for it. Dark stays because the panel has always been dark and some
+ * readers prefer it; neither is a correctness question.
+ */
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme
+  $('theme').textContent = theme === 'dark' ? '浅色' : '深色'
+  try {
+    localStorage.setItem(THEME_KEY, theme)
+  } catch {
+    // A locked-down profile may refuse storage; the theme still applies for this run.
+  }
+}
+
+let savedTheme = null
+try {
+  savedTheme = localStorage.getItem(THEME_KEY)
+} catch {
+  savedTheme = null
+}
+applyTheme(savedTheme === 'dark' ? 'dark' : 'light')
+$('theme').onclick = () =>
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')
 
 $('lib-open').onclick = () => setLibraryOpen(!library.open)
 $('lib-search').oninput = (e) => { library.search = e.target.value; renderLibrary() }
@@ -3009,15 +3355,155 @@ $('tray-clear').onclick = () => {
   renderTray()
 }
 
-$('tray-send').onclick = async () => {
-  const result = $('tray-result')
-  const button = $('tray-send')
-  if (state.tray.length === 0) {
-    result.hidden = false
-    result.textContent = '没有选中任何内容。'
-    return
+$('tray-send').onclick = () => openGive()
+
+/* ---------------------------------------------------------- 交给 · 回执 */
+
+/**
+ * The "交给" dialog: one question, where to.
+ *
+ * What travels was decided by the blocks picked in the tree, so the manifest below
+ * the choice is something to check rather than something to assemble. The design
+ * sketch once drew those parts as checkboxes; they are derived, and offering them
+ * as choices would ask the reader to decide what the code decides.
+ *
+ * Each option says how it will be delivered before it is chosen - an unknown
+ * capability reads as unknown, never as automatic.
+ */
+function openGive() {
+  if (state.tray.length === 0) return
+  const body = $('give-body')
+  body.replaceChildren()
+
+  const picks = state.tray
+  const sessions = [...new Set(picks.map((p) => `${p.harness}:${p.session}`))]
+  const turns = [...new Set(picks.flatMap((p) => p.turns ?? []))].sort((a, b) => a - b)
+  const range = turns.length
+    ? turns.length > 1 && turns[turns.length - 1] - turns[0] + 1 === turns.length
+      ? `第 ${turns[0] + 1}–${turns[turns.length - 1] + 1} 轮`
+      : `第 ${turns.map((t) => t + 1).join('、')} 轮`
+    : '未标轮次'
+
+  const intro = document.createElement('p')
+  intro.className = 'give-intro'
+  intro.textContent = '这一步只决定「送到哪」。带走什么已经由你选的段决定了，不再让你重复挑一次。'
+
+  const dlg = div('dlg')
+  const head = div('dlg-h')
+  const h3 = document.createElement('h3')
+  h3.textContent = '交给另一个 Agent'
+  const sub = document.createElement('p')
+  sub.textContent = `选了 ${picks.length} 段 · ${range} · 来自 ${sessions.length} 个会话`
+  head.append(h3, sub)
+
+  const box = div('dlg-b')
+  const label = div('lbl')
+  label.textContent = '交给谁'
+  box.append(label)
+
+  let chosen = state.targets[0] ?? null
+  const warn = div('warnbox')
+  warn.hidden = true
+  const options = []
+
+  const showWarn = () => {
+    const cap = state.caps[chosen]
+    warn.hidden = Boolean(cap?.auto)
+    if (!warn.hidden) {
+      warn.textContent = cap
+        ? `这个目标需要你粘贴一次。${cap.reason ?? ''}点「交给」后内容会写进文件${chosen ? `并准备好给你粘贴` : ''}。`
+        : '还不知道这个目标能不能自动接手：没有它的注入配置。会按粘贴处理。'
+    }
   }
-  button.disabled = true
+
+  for (const id of state.targets) {
+    const cap = state.caps[id]
+    const opt = div(`opt${id === chosen ? ' on' : ''}`)
+    const t = div('t')
+    const b = document.createElement('b')
+    b.textContent = id
+    const badge = span(`cap ${cap ? (cap.auto ? 'auto' : 'man') : 'unknown'}`)
+    badge.textContent = !cap ? '未知' : cap.auto ? `自动 · ${cap.tier}` : '需要你粘贴一次'
+    b.append(badge)
+    const d = document.createElement('span')
+    d.textContent = !cap
+      ? '没有它的注入配置，按粘贴处理。'
+      : cap.auto
+        ? `会通过 ${cap.tier} 新建会话并把内容送进去。`
+        : `${cap.reason ?? '不能自动新建会话'}。只会写好文件，需要你粘贴一次。`
+    t.append(b, d)
+    opt.append(t)
+    opt.onclick = () => {
+      chosen = id
+      for (const other of options) other.classList.toggle('on', other === opt)
+      showWarn()
+    }
+    options.push(opt)
+    box.append(opt)
+  }
+
+  const manifestLabel = div('lbl')
+  manifestLabel.textContent = '会带走什么（不需要你选）'
+  box.append(manifestLabel)
+
+  const manifest = div('manifest')
+  const mi = (title, detail, note, omitted = false) => {
+    const row = div(`mi${omitted ? ' omit' : ''}`)
+    const b = document.createElement('b')
+    b.textContent = title
+    const s = document.createElement('span')
+    s.textContent = detail
+    const i = document.createElement('i')
+    i.textContent = note
+    row.append(b, s, i)
+    return row
+  }
+  manifest.append(
+    mi(`选中的 ${picks.length} 段原文`, `${range}，逐条带出处`, '原样'),
+    mi('来自哪个会话、第几轮到第几轮', sessions.join('、'), '可回读'),
+    mi('你的说明', $('tray-note').value.trim() || '（没写）', '可选'),
+    mi('没选的轮次', '不进包，但告诉对方去哪读', '省略', true),
+    mi('全部工具输出', '默认不进包', '省略', true),
+  )
+  box.append(manifest)
+
+  const hint = document.createElement('p')
+  hint.className = 'hint'
+  hint.textContent = '这些是派生出来的，不用你选。原文已存档，接手方需要时可以自己读。'
+  box.append(hint, warn)
+
+  const foot = div('dlg-f')
+  const facts = span('dlg-facts')
+  facts.textContent = '压缩：不压缩 · 原样带走'
+  const sp = div('spacer')
+  const back = document.createElement('button')
+  back.textContent = '返回挑选'
+  back.onclick = () => closeGive()
+  const go = document.createElement('button')
+  go.className = 'primary'
+  go.textContent = '交给'
+  go.disabled = !chosen
+  go.onclick = async () => {
+    go.disabled = true
+    go.textContent = '正在交给…'
+    await sendTray(chosen)
+  }
+  foot.append(facts, sp, back, go)
+
+  dlg.append(head, box, foot)
+  body.append(intro, dlg)
+  $('give').hidden = false
+  showWarn()
+}
+
+function closeGive() {
+  $('give').hidden = true
+  $('give-body').replaceChildren()
+}
+
+/** Send what is in the tray, then show what actually happened. */
+async function sendTray(target) {
+  const result = $('tray-result')
   result.hidden = false
   result.textContent = '正在送入…'
   try {
@@ -3027,7 +3513,7 @@ $('tray-send').onclick = async () => {
       body: JSON.stringify({
         picks: state.tray,
         note: $('tray-note').value,
-        target: $('tray-target').value || state.targets[0],
+        target,
       }),
     })
     const data = await res.json()
@@ -3036,14 +3522,85 @@ $('tray-send').onclick = async () => {
     // misconfigured would mean picking it all again.
     if (data.ok) {
       state.tray = []
+      tree.picked.clear()
       $('tray-note').value = ''
       renderTray()
     }
+    closeGive()
+    openReceipt(target, data)
   } catch (err) {
     result.textContent = `送入失败: ${err.message}`
-  } finally {
-    button.disabled = false
+    closeGive()
   }
+}
+
+/**
+ * The receipt: what happened, in the target's own terms.
+ *
+ * Only fields the delivery actually returned are shown. In particular there is no
+ * duration: nothing here measures one, and a number that was not measured is the
+ * mistake this project's own rules exist to prevent.
+ */
+function openReceipt(target, data) {
+  const body = $('receipt-body')
+  body.replaceChildren()
+
+  const dlg = div('dlg')
+  const head = div('dlg-h')
+  const h3 = document.createElement('h3')
+  const ok = data.ok && !data.manual
+  h3.textContent = !data.ok ? '没有送出去' : data.manual ? `已写好交给 ${target} 的内容，需要你粘贴一次` : `已交给 ${target}，对方已经接手`
+  const sub = document.createElement('p')
+  sub.textContent = data.ok
+    ? data.manual
+      ? '这个目标不能自动新建会话，所以它没有自己开始。'
+      : '新建了会话，内容已送入，不用粘贴。'
+    : data.error ?? data.detail ?? '未知错误'
+  head.append(h3, sub)
+
+  const box = div('dlg-b')
+  const facts = div('rc-facts')
+  const fact = (k, v) => {
+    if (v === null || v === undefined || v === '') return
+    const row = div('rc-f')
+    const kk = span('k')
+    kk.textContent = k
+    const vv = span('v')
+    vv.textContent = v
+    row.append(kk, vv)
+    facts.append(row)
+  }
+  fact('走了哪档', data.tier ? `${data.tier} · ${data.manual ? '需粘贴' : '自动'}` : null)
+  fact('带走了', data.chars ? `${data.picks} 项 · ${data.chars.toLocaleString()} 字符` : null)
+  fact('新会话', data.sessionId ?? null)
+  fact('文件', data.file ?? null)
+  fact('对方回了', data.output ? `「${String(data.output).trim().slice(0, 200)}」` : null)
+  box.append(facts)
+
+  if (data.nextStep) {
+    const next = div('next')
+    const b = document.createElement('b')
+    b.textContent = '接着做什么'
+    const p = document.createElement('p')
+    p.textContent = data.nextStep
+    next.append(b, p)
+    box.append(next)
+  }
+
+  const foot = div('dlg-f')
+  const sp = div('spacer')
+  const close = document.createElement('button')
+  close.className = 'primary'
+  close.textContent = '好'
+  close.onclick = () => {
+    $('receipt').hidden = true
+    body.replaceChildren()
+  }
+  foot.append(sp, close)
+
+  dlg.append(head, box, foot)
+  body.append(dlg)
+  $('receipt').hidden = false
 }
 
 /** A one-line honest report of what happened to a selection. */

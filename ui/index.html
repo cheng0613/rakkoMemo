@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -17,6 +17,7 @@
       <button id="tree-open" title="按项目浏览完整会话原文">记忆树</button>
       <button id="refresh" title="重新扫描">刷新</button>
       <button id="settings-open" title="来源、目标能力、模型与存储">设置</button>
+      <button id="theme" title="切换深色/浅色">深色</button>
     </header>
 
     <main>
@@ -142,6 +143,20 @@
         <div id="tray-result" class="muted" hidden></div>
       </div>
     </aside>
+
+    <!-- "交给" asks one question: where to. What travels was decided by the blocks
+         picked in the tree, so it is shown as a manifest to check rather than as
+         choices to make. Built by script, so the container carries no copy that
+         could drift from what the tray actually holds. -->
+    <section id="give" class="overlay" hidden>
+      <div id="give-body"></div>
+    </section>
+
+    <!-- The receipt. Only what the delivery actually returned: tier, size, new
+         session id, file, next step. No duration - nothing here measures one. -->
+    <section id="receipt" class="overlay" hidden>
+      <div id="receipt-body"></div>
+    </section>
 
     <!-- Bare specifiers: markmap-view imports `d3` and `markmap-common` by name,
          which a browser cannot resolve without a map. The server exposes the
