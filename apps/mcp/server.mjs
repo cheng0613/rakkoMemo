@@ -196,6 +196,13 @@ const TOOLS = [
             'Session key as harness:id. Reads that session\'s own page instead of the project page. ' +
             'Use this when the project page points at a session and you need its detail.',
         },
+        budget: {
+          type: 'number',
+          description:
+            'How many sessions may be compressed to build a page when none exists. ' +
+            'Default 1. Pass 0 to spend nothing and just learn that the page is missing. ' +
+            'Compressing a large session takes minutes.',
+        },
         section: {
           type: 'string',
           description:
@@ -227,9 +234,52 @@ const TOOLS = [
 
       if (!args.project) return wiki.index ?? `(no wiki yet at ${wikiRoot(config)})`
       const file = path.join(wiki.root, 'projects', `${args.project}.md`)
-      if (!fs.existsSync(file)) return `no page for project "${args.project}". Index:\n\n${wiki.index ?? '(empty)'}`
+      if (fs.existsSync(file)) {
+        const page = fs.readFileSync(file, 'utf8')
+        return `${file}\n\n${pickSection(page, args.section)}`
+      }
+
+      // No page yet. Rather than saying so, build one - if a summarizer is configured
+      // and the caller did not ask us not to spend anything.
+      //
+      // This is what makes the memory a memory instead of a folder of files someone has
+      // to remember to fill: an agent asking about a project it has never seen is the
+      // exact moment the page is worth writing, and it is the only moment that can be
+      // justified as spending the user's tokens.
+      const { ensureProjectPage } = await imp('src/on-demand.js')
+      const { Summarizer } = await imp('src/summarizer.js')
+      const summarizer = new Summarizer(config)
+      const budget = args.budget ?? (summarizer.available ? 1 : 0)
+
+      if (!summarizer.available) {
+        return (
+          `no page for project "${args.project}", and no summarizer is configured so one cannot be written.\n` +
+          `Index:\n\n${wiki.index ?? '(empty)'}`
+        )
+      }
+      if (budget === 0) {
+        return (
+          `no page for project "${args.project}" yet. Call relay_wiki again with budget=1 to compress it now.\n` +
+          `Index:\n\n${wiki.index ?? '(empty)'}`
+        )
+      }
+
+      const built = await ensureProjectPage(store, config, summarizer, args.project, { budget })
+      if (!built.ok) {
+        return `could not build a page for "${args.project}": ${built.reason}. Index:\n\n${wiki.index ?? '(empty)'}`
+      }
+      if (!fs.existsSync(file)) {
+        return (
+          `compressed ${built.compressedNow.length} session(s) for "${args.project}" but no page was written ` +
+          `(${built.reason ?? 'the largest session produced no summary'}). Index:\n\n${wiki.index ?? '(empty)'}`
+        )
+      }
       const page = fs.readFileSync(file, 'utf8')
-      return `${file}\n\n${pickSection(page, args.section)}`
+      const cost = built.compressedNow.length
+        ? `\n\n> 本页刚刚生成：压缩了 ${built.compressedNow.length} 个会话` +
+          `${built.remaining > 0 ? `，还有 ${built.remaining} 个未压缩（再调一次 relay_wiki 可继续）` : ''}。`
+        : ''
+      return `${file}${cost}\n\n${pickSection(page, args.section)}`
     },
   },
   {
