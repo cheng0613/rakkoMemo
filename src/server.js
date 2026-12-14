@@ -13,6 +13,7 @@ import { summarizerReady } from './config.js'
 import { projectKey } from './project.js'
 import { transferIndex, recordTransfer } from './transfers.js'
 import { buildMindmap } from './mindmap.js'
+import { treeFor, sessionBlock } from './tree.js'
 import { compressSession, readCompressed, writeCompressed } from './compress.js'
 import { buildProjectBrief, overviewSource } from './aggregate.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
@@ -309,6 +310,47 @@ export function createServer(store, { live = true } = {}) {
               wiki: projectFacts(session.cwd, store.config),
             }),
           )
+        }
+        case '/api/tree/projects':
+          // The first screen. `sessions: false` because the full tree is 228.7KB on this
+          // machine against 10.5KB for the project layer alone - measured - and a panel
+          // drawing 58 project rows has no use for 747 session rows to do it.
+          return send(res, 200, treeFor(store, { sessions: false }))
+        case '/api/tree/sessions': {
+          // The second level, for one project. Unknown project is an empty list rather
+          // than a 404: the project list is the caller's own input, and a key that
+          // matches nothing is a stale client, not a broken server.
+          const project = url.searchParams.get('project')
+          if (!project) return send(res, 400, { error: 'missing project' })
+          const tree = treeFor(store, { project })
+          if (tree.projects.length === 0) return send(res, 200, { project, sessions: [], total: 0 })
+          const only = tree.projects[0]
+          return send(res, 200, {
+            project: only.key,
+            name: only.name,
+            turns: only.turns,
+            sessions: only.children ?? [],
+            total: (only.children ?? []).length,
+          })
+        }
+        case '/api/tree/session': {
+          // One block of turns, with its messages. `block` defaults to 0 so opening a
+          // session does not require knowing the block size.
+          const key = url.searchParams.get('key')
+          if (!key) return send(res, 400, { error: 'missing key' })
+          const block = Number(url.searchParams.get('block') ?? 0)
+          const of = url.searchParams.get('blockTurns')
+          const out = sessionBlock(store, key, block, {
+            // `tools=0` drops tool parts. They are most of a transcript's bulk, and a
+            // caller that wants prose should not have to filter it out itself.
+            includeTools: url.searchParams.get('tools') !== '0',
+            ...(of ? { blockTurns: Number(of) } : {}),
+          })
+          if (out.error === 'unknown session') return send(res, 404, out)
+          // An out-of-range block is a 400 with the valid range, not a 404: the session
+          // exists and the caller can fix the request.
+          if (out.error) return send(res, 400, out)
+          return send(res, 200, out)
         }
         case '/api/session-page': {
           // The page rakko-memo wrote about this session - what a handoff left

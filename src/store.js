@@ -43,7 +43,12 @@ export class Store {
     this.manifestDir = options.manifestDir
     this.config = options.config ?? DEFAULT_CONFIG
     this.intervalMs = options.intervalMs ?? 5000
-    this.sessionLimit = options.sessionLimit ?? 200
+    // Per manifest. 200 was the old default, and on this machine it truncated claude
+    // from 346 sessions to 200 - a 42% hole in every view built on `list()`, with
+    // nothing anywhere saying so. 5000 is not a real limit; it is high enough that a
+    // single harness would have to grow 14x to hit it, and the cost of listing sessions
+    // is one directory read each.
+    this.sessionLimit = options.sessionLimit ?? 5000
     this.manifests = []
     this.probes = new Map()
     this.sessions = []

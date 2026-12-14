@@ -175,7 +175,13 @@ function safeTurns(manifest, session) {
 }
 
 function serve() {
-  const store = new Store({ manifestDir: MANIFEST_DIR, intervalMs: interval, config }).init()
+  // `sessionLimit` is per manifest, and the default of 200 was silently dropping
+  // sessions: measured on this machine, claude has 346 and only 200 were listed - 146
+  // sessions, 42% of that harness, invisible to every view built on `store.list()`.
+  //
+  // A server is the one caller that must not truncate: its whole job is to show
+  // everything that exists. The panel and the memory tree both read from here.
+  const store = new Store({ manifestDir: MANIFEST_DIR, intervalMs: interval, config, sessionLimit: 5000 }).init()
   const server = createServer(store)
   server.listen(port, host, () => {
     console.log(`sessionbus  http://${host}:${port}`)
