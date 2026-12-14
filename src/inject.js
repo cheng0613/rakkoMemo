@@ -157,12 +157,14 @@ async function injectPiRpc(session, markdown, config) {
       '--mode', 'rpc',
       '--no-approve',
       '--no-extensions',
-      '--agent-dir', agentDir,
       '--session-dir', sessionDir,
       '--provider', 'sessionbus',
       '--model', provider.model,
     ],
-    { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false },
+    // pi has no `--agent-dir` flag; passing one made every run fail before it
+    // started. The config directory comes from PI_CODING_AGENT_DIR (docs:
+    // environment-variables.md), so the isolated models.json is reached that way.
+    { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: agentDir } },
   )
 
   let stdout = ''
@@ -666,6 +668,9 @@ export function killTree(child) {
 
 export function spawnBin(bin, args, options = {}) {
   const needsShell = /\.(?:cmd|bat)$/i.test(bin)
-  if (!needsShell) return spawn(bin, args, { windowsHide: true, shell: false, ...options })
-  return spawn(`"${bin}"`, args, { windowsHide: true, shell: true, ...options })
+  // `shell` is decided here and placed last so a caller cannot override it: a
+  // caller passing `shell: false` made Windows report ENOENT for an existing
+  // pi.cmd, and the pi injector fell through to the file tier on every run.
+  if (!needsShell) return spawn(bin, args, { windowsHide: true, ...options, shell: false })
+  return spawn(`"${bin}"`, args, { windowsHide: true, ...options, shell: true })
 }
