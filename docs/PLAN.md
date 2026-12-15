@@ -169,7 +169,91 @@ MCP server + 每轮注入索引），**建完被要求整体回滚**。回滚理
 
 ## 四、实施顺序
 
-依赖关系：**A → B → C**，D 可与 A 并行。
+依赖关系：**W → A → B → C**，D 可与 A 并行。
+
+### W. Wiki 存储前置（P0，先于 A）
+
+**用户原话（2026-12-15）**：
+
+> 交接文档是应该放到 Wiki 当中的。所以可以设计一下，在这篇计划之中加入一个
+> wiki 存储的前置功能。
+
+**含义**：抽离 / 派生的任何文档（交接包、选段、会话页、项目页）**先落 Wiki 存储，
+再谈投递**。项目目录只读，任何路径都不再往别人的项目里写文件。这也把交接包放进
+了「LLM Wiki 四层规划」的 L2 层（它是会话级派生文档，不是原始层）。
+
+#### 问题（实测，2026-12-15）
+
+现在抽离出来的文档写进了**被交接项目自己的工作目录**：
+
+| 项目 | `.relay/handoffs/` | 体积 |
+| --- | --- | --- |
+| rakkoMemo（本仓库） | 8,279 个文件 | 39 MB |
+| rakko-agent | 1,566 个文件 | 11 MB |
+| loop | 118 个文件 | 2.3 MB |
+
+三处写入都走 `resolvePacketDir()`（`src/packet.js:951`）：默认 `packet.dir =
+'.relay/handoffs'` 是相对路径，被拼到 `session.cwd` 上。
+
+- `buildPacket()` 每次都写盘（`src/packet.js:164`）——**连只读的导图
+  `/api/mindmap`（`src/server.js:304`）和后台刷新页面（`src/page-writer.js:42`）
+  也会往项目目录写包**。只读接口产生了写副作用。
+- C 档 `injectFile` 把 `LATEST.md` 写进项目目录（`src/inject.js:546`）。
+- 同一份交接包其实**已经**被 `writeWiki` 存进 `~/.rakko-memo/wiki/sessions/`
+  （`src/wiki.js:1197`）。项目目录那份是第二份、没人读。
+- 另一个断点：server 的 `handoff()` 只做 `buildPacket → inject`，**不写归档也不写
+  wiki**（只有 CLI 写）。所以 13 次 UI 交接只留下 3 份归档——「先存后投」在 UI 这条
+  路上根本没成立。
+
+#### 设计
+
+**原则：抽离 / 派生的文档，先落 Wiki 存储，再投递；项目目录永不写入。**
+
+落点（全部在 `~/.rakko-memo/wiki/` 下，跟归档、压缩同级）：
+
+```
+~/.rakko-memo/wiki/
+  INDEX.md                              索引
+  projects/<slug>.md                    项目页（状态卡）
+  sessions/<slug>_<harness>_<id>.md     交接包（唯一落点，已有）
+  sessions/pages/<harness>_<id>.md      会话页（压缩叙事，已有）
+  inbox/LATEST.md                       C 档待粘贴入口（新）
+```
+
+规则：
+
+1. **`resolvePacketDir()` 不再读 `session.cwd`。** 改为 `packetDir(config)`，从
+   `wikiRoot(config)` 派生（`<wiki>/inbox/`）。`inProject` / `relocated` 两个字段
+   删除；`packet.dir` 配置保留，但相对路径相对 **数据目录** 解析，不再相对项目。
+2. **`buildPacket()` 不再写盘。** 它变成纯函数：返回 markdown 与结构化 `data`。
+   写文件交给存储层——`writeWiki()` 已经写 `sessions/<slug>_<harness>_<id>.md`，
+   删掉 `writePacket()`。导图、预览这类只读调用从此没有副作用。
+3. **存储前置：先写 Wiki，再注入。** `handoff()`（server 与 CLI 同构）顺序固定：
+   `writeArchive → compression → writeWiki（项目页 + 会话页 + 交接包） → inject`。
+   server 的 `handoff()` 补上缺失的 archive + wiki 两步。
+4. **C 档的 `LATEST.md`** 改写到 `wiki/inbox/LATEST.md`，不再写项目目录。
+5. **注入器的 cwd 兜底**（源 cwd 不存在时）：`injectCli` / `injectPiRpc` 用
+   `dataDir(config)`，不再落到 `process.cwd()`。`relocated` 的提示语相应改写。
+
+#### 实现清单
+
+| # | 事项 | 文件 |
+| --- | --- | --- |
+| W1 | `packetDir(config)` 从 `wikiRoot` 派生；`resolvePacketDir` 不再用 `session.cwd` | `src/packet.js` |
+| W2 | `buildPacket` 去掉 `writePacket` 副作用；`handle` 的 `packetFile` 取 `writeWiki` 返回的 `sessionFile` | `src/packet.js` |
+| W3 | server `handoff()` 补 `writeArchive` + `writeWiki`，先存后投；`handoff` 的 `packetFile` 取 wiki 结果 | `src/server.js` |
+| W4 | `injectFile` 的 `LATEST.md` 改写到 `wiki/inbox/` | `src/inject.js` |
+| W5 | 改测试：`handoff.test.js`、`send-selection.test.js`、`packet-fast.test.js` 断言新路径；**新增断言：一次交接 + 一次导图后，项目目录不新增任何文件** | `test/*.test.js` |
+| W6 | README 更新：「落在目标项目的 `.relay/handoffs/`」改为 wiki 路径 | `README.md` |
+
+**验收标准**：
+
+- 跑一次完整交接 + 打开一次导图，`session.cwd` 目录**不新增任何文件**（前后文件列表一致）
+- 交接包出现在 `~/.rakko-memo/wiki/sessions/`，C 档入口在 `wiki/inbox/LATEST.md`
+- 现有 910 测试更新后全过
+
+**不做**：不迁移、不删除三个项目里已经生成的 `.relay/`（历史产物，删属于用户数据；
+新路径不再写它们）。
 
 ### A. 让迁移真的自动（P0）
 
