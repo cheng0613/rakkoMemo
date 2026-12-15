@@ -430,9 +430,10 @@ export function createServer(store, { live = true } = {}) {
           return readJsonBody(req).then((body) => {
             const key = String(body?.key ?? '')
             const target = String(body?.target ?? 'opencode')
+            const fast = Boolean(body?.fast) // Fast mode: skip compression, use recent turns only
             if (!key) return send(res, 400, { error: 'missing key' })
             if (!store.byKey.has(key)) return send(res, 404, { error: 'unknown session' })
-            const id = store.jobs.start({ key, target }, (progress) => handoff(store, key, target, progress))
+            const id = store.jobs.start({ key, target, fast }, (progress) => handoff(store, key, target, progress, fast))
             return send(res, 200, { id })
           })
         }
@@ -896,7 +897,7 @@ export function transferCandidates(store, { minTurns = 8 } = {}) {
  * the same behaviour as before. The panel passes one, because a minute of silence
  * is indistinguishable from a hung request.
  */
-async function handoff(store, key, target, progress = null) {
+async function handoff(store, key, target, progress = null, fast = false) {
   if (!key) return { ok: false, error: 'missing key' }
   const entry = store.byKey.get(key)
   if (!entry) return { ok: false, error: 'unknown session' }
@@ -905,55 +906,64 @@ async function handoff(store, key, target, progress = null) {
   const turns = store.turnsFor(key) || []
   const summarizer = new Summarizer(store.config)
 
-  // Name the work before it starts, so a slow first stage is not silent.
-  progress?.stage('brief', summarizer.available ? '读取项目其他会话' : '没有可用模型，跳过')
-
-  // Same order as the CLI: brief first, then the packet that carries it. The two
-  // entry points must produce the same document, or a handoff from the panel
-  // would be a different artefact from the same handoff on the command line.
+  // Declared here rather than inside the slow branch: the final packet call reads
+  // it, and a `let` scoped to the branch would make the non-fast path throw a
+  // ReferenceError right after building the brief.
   let projectBrief = null
-  if (summarizer.available) {
-    const overviewFor = overviewSource({
-      store,
-      config: store.config,
-      summarizer,
-      transcriptPath,
-      fs,
-      compress: { readCompressed, writeCompressed, compressSession },
-    })
-    projectBrief = await buildProjectBrief({
-      source: session,
-      sessions: store.sessions,
-      turnCounts: store.turnCounts(),
-      overviewFor,
-      summarizer,
-      config: store.config,
-      model: summarizer.providers?.[0]?.model ?? null,
-      // Keyed on the session's own update time, not on the archive file.
-      //
-      // A handoff rewrites the archive, so an archive mtime changes on every run
-      // even when the conversation has not - which made every fingerprint unique
-      // and the cache never hit. updatedAt moves when the session does.
-      stampFor: (s) => String(s.updatedAt ?? 0),
-    })
-    progress?.done('brief', projectBrief?.ok ? `${projectBrief.sessions?.length ?? 0} 个会话` : '没有可用的项目历史')
-  } else {
-    // Not a failure: without a model the packet is still built, just without a
-    // narrative. Saying "skipped" keeps it from looking like something broke.
-    progress?.done('brief', '没有可用模型')
-  }
 
-  progress?.stage('packet', summarizer.available ? '压缩并抽取上下文' : '按固定格式整理')
+  // Name the work before it starts, so a slow first stage is not silent.
+  if (fast) {
+    progress?.stage('packet', '快速打包（原始轮次，无压缩）')
+  } else {
+    progress?.stage('brief', summarizer.available ? '读取项目其他会话' : '没有可用模型，跳过')
+
+    // Same order as the CLI: brief first, then the packet that carries it. The two
+    // entry points must produce the same document, or a handoff from the panel
+    // would be a different artefact from the same handoff on the command line.
+    if (summarizer.available) {
+      const overviewFor = overviewSource({
+        store,
+        config: store.config,
+        summarizer,
+        transcriptPath,
+        fs,
+        compress: { readCompressed, writeCompressed, compressSession },
+      })
+      projectBrief = await buildProjectBrief({
+        source: session,
+        sessions: store.sessions,
+        turnCounts: store.turnCounts(),
+        overviewFor,
+        summarizer,
+        config: store.config,
+        model: summarizer.providers?.[0]?.model ?? null,
+        // Keyed on the session's own update time, not on the archive file.
+        //
+        // A handoff rewrites the archive, so an archive mtime changes on every run
+        // even when the conversation has not - which made every fingerprint unique
+        // and the cache never hit. updatedAt moves when the session does.
+        stampFor: (s) => String(s.updatedAt ?? 0),
+      })
+      progress?.done('brief', projectBrief?.ok ? `${projectBrief.sessions?.length ?? 0} 个会话` : '没有可用的项目历史')
+    } else {
+      // Not a failure: without a model the packet is still built, just without a
+      // narrative. Saying "skipped" keeps it from looking like something broke.
+      progress?.done('brief', '没有可用模型')
+    }
+
+    progress?.stage('packet', summarizer.available ? '压缩并抽取上下文' : '按固定格式整理')
+  }
 
   const packet = await buildPacket({
     session,
     turns,
     config: store.config,
-    summarizer: summarizer.available ? summarizer : null,
+    summarizer: !fast && summarizer.available ? summarizer : null,
     target,
     sessions: store.sessions,
     turnCounts: store.turnCounts(),
-    projectBrief,
+    projectBrief: fast ? null : projectBrief,
+    fast,
   })
 
   progress?.done('packet', `${(packet.markdown?.length ?? 0).toLocaleString()} 字符`)

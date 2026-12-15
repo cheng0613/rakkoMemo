@@ -74,6 +74,9 @@ export async function buildPacket({
   // rather than produced here because building it needs every session on the
   // project, and buildPacket only ever sees the one being handed off.
   projectBrief = null,
+  // Fast mode: skip compression, use recent turns only. For in-progress sessions
+  // that need to be handed off quickly without waiting for model calls.
+  fast = false,
 }) {
   const errors = []
 
@@ -114,14 +117,19 @@ export async function buildPacket({
   let summary = null
   let fallback = false
 
-  // The project brief wins over the single-session summary when present.
-  //
-  // This tool exists to be an external memory, and the unit of that memory is the
-  // project, not one conversation. A summary of the session being handed off
-  // cannot mention a decision made three sessions ago - it was never in the room.
-  // When a brief exists it is the better answer to "what does this project know",
-  // so it replaces the narrower one rather than being added beside it.
-  if (projectBrief?.ok && projectBrief.brief) {
+  // Fast mode skips summary to save time (no model calls). The skeleton
+  // (goal, recent turns, tools, file changes) is still built deterministically.
+  if (fast) {
+    fallback = true
+    errors.push('fast mode: summary skipped')
+  } else if (projectBrief?.ok && projectBrief.brief) {
+    // The project brief wins over the single-session summary when present.
+    //
+    // This tool exists to be an external memory, and the unit of that memory is the
+    // project, not one conversation. A summary of the session being handed off
+    // cannot mention a decision made three sessions ago - it was never in the room.
+    // When a brief exists it is the better answer to "what does this project know",
+    // so it replaces the narrower one rather than being added beside it.
     summary = projectBrief.brief
   } else if (summarizer && transcript) {
     const result = await summarizer.summarize(transcript, { session })
