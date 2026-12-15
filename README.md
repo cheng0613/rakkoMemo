@@ -170,10 +170,9 @@ node bin/rakko-memo.js clients
 
 面板只监听 `127.0.0.1`。
 
-它**会**写的地方只有两处，都是有意为之：
+交接前先把完整会话归档到 `~/.rakko-memo/archive/`，保存 Wiki 后再投递。自动投递会通过目标 Harness 的接口新建会话。项目目录中的历史 .relay 文件原样保留。
 
-1. 目标项目的 `.relay/handoffs/` —— 交接包落盘。**从不碰 `AGENTS.md` 或任何其他项目文件。**
-2. 目标 Harness 自己的会话库 —— 仅在 A 档注入时，通过目标自己的 HTTP API 新建会话。
+选段单独保存在 `wiki/selections/`，手动投递另写 `wiki/inbox/LATEST.md`。旧默认配置沿用新入口。自定义 packet.dir 只影响手动入口，相对路径从数据目录解析。
 
 ⚠️ **`opencode serve` 的 `/config` 端点会明文返回 provider 的 apiKey。**
 注入器只用 `/session` 相关端点；不要把 serve 端口暴露到本机以外。
@@ -184,7 +183,7 @@ Session ID 在 Harness 之间不共通，也不该共通（消息结构、工具
 硬转只会得到一个坏掉的会话）。真正可移植的是三样东西：**目标与约束**、**代码现状**
 （git 是最可靠的事实源）、**未完成的下一步**。
 
-交接包是一个 Markdown 文档，落在目标项目的 `.relay/handoffs/`：
+交接包是一个 Markdown 文档，落在 `~/.rakko-memo/wiki/sessions/<项目>_<来源>_<会话>.md`，同一会话再次交接时更新：
 
 ```markdown
 ---
@@ -216,9 +215,9 @@ context_at_handoff: 321958
 | A `http` | 起 headless server → 建会话 → 发消息 | OpenCode | ✅ 已验证 |
 | A `rpc` | 起 `--mode rpc` 子进程 → 发 JSONL 命令 | pi | ✅ 已验证 |
 | B `cli` | 喂给 headless CLI（stdin） | Claude Code / Codex | ✅ 已验证 |
-| C `file` | 写 `.relay/handoffs/LATEST.md` + 复制到剪贴板 | **任何 Harness** | ✅ 已验证 |
+| C `file` | 写 `~/.rakko-memo/wiki/inbox/LATEST.md` + 复制到剪贴板 | **任何 Harness** | ✅ 已验证 |
 
-C 档是"通用性"的保险：任何读项目目录的 Agent 都会看到交接包，所以不存在接不上的 Harness。
+C 档会显示文件路径。复制成功后可直接粘贴，否则请打开该文件复制内容。
 CodeBuddy 和 Cindy 就走这一档。
 
 A 档 `http` 用 `noReply: true` —— 注入的是**上下文**，不是新任务，由你决定何时让目标 Agent 开工。
@@ -273,9 +272,9 @@ Cindy 只能走 C 档。**这是 Harness 的属性，不是 rakko-memo 未实现
 2. **看输出里的两个关键信息**
 
    ```
-   packet   D:\project\.relay\handoffs\2026-12-06T14-43-08-434Z_cindy_4610fe50.md
-   result   wrote D:\project\.relay\handoffs\LATEST.md and copied to clipboard
-   next     在 D:\project 的 Agent 里新建会话，粘贴剪贴板内容（Ctrl+V）
+   packet   ~/.rakko-memo/wiki/sessions/project-abc_cindy_4610fe50.md
+   result   wrote ~/.rakko-memo/wiki/inbox/LATEST.md and copied to clipboard
+   next     在目标 Agent 里新建会话，粘贴剪贴板内容（Ctrl+V）
    ```
 
    - `packet` 是本次的完整交接包，`LATEST.md` 是固定入口（方便反复使用）。
@@ -295,7 +294,7 @@ Cindy 只能走 C 档。**这是 Harness 的属性，不是 rakko-memo 未实现
 
 #### 为什么不能直接写 Cindy 的数据库
 
-技术上可行（它是 SQLite），但 rakko-memo 对**所有源 Harness 数据库只读**（`file:...?mode=ro`）。直接写会有三个问题：绕过 Cindy 自己的状态机与快照逻辑、可能破坏正在运行的会话、且 Cindy 升级后随时失效。允许写入的范围只有两处：`.relay/handoffs/`（交接包）和 `~/.rakko-memo/wiki`。
+技术上可行（它是 SQLite），但 rakko-memo 对**所有源 Harness 数据库只读**（`file:...?mode=ro`）。直接写会有三个问题：绕过 Cindy 自己的状态机与快照逻辑、可能破坏正在运行的会话、且 Cindy 升级后随时失效。本地归档和 Wiki 默认保存在 `~/.rakko-memo/`。
 
 #### 一个替代方案
 

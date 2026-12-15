@@ -17,10 +17,10 @@ import { treeFor, sessionBlock } from './tree.js'
 import { compressSession, readCompressed, writeCompressed } from './compress.js'
 import { buildProjectBrief, overviewSource } from './aggregate.js'
 import { createWarmer, warmAfterTransfer, makeIsWarm } from './warm.js'
-import { projectFacts } from './wiki.js'
+import { projectFacts, writeWiki, writeSelection } from './wiki.js'
 import { readProjectPage, listProjectPages } from './project-page.js'
 import { readSessionPage } from './session-page.js'
-import { transcriptPath, readArchive } from './archive.js'
+import { transcriptPath, readArchive, writeArchive } from './archive.js'
 import { sessionView, sessionViews, summariseViews, archivedOnly } from './session-view.js'
 import { archiveReport } from './archive-stats.js'
 import { groupByProject } from './projects.js'
@@ -544,7 +544,7 @@ function readArchiveTurns(config, session) {
  * A map without this layer is still a map; a map that pretends to have a
  * narrative it never built is not.
  */
-async function servedCompression(store, entry, summarizer, { rebuild = false } = {}) {
+async function servedCompression(store, entry, summarizer, { rebuild = false, fullTurns = null } = {}) {
   if (!summarizer?.available) return null
 
   const session = publicSession(entry.session)
@@ -564,15 +564,15 @@ async function servedCompression(store, entry, summarizer, { rebuild = false } =
   }
 
   if (!rebuild) {
-    const cached = readCompressed(store.config, session, stat)
+    const cached = readCompressed(store.config, session, stat, session.updatedAt ?? null)
     if (cached) return cached
   }
 
-  const turns = store.turnsFor(`${session.harness}:${session.id}`, { maxTurns: Infinity }) || []
+  const turns = fullTurns ?? store.turnsFor(`${session.harness}:${session.id}`, { maxTurns: Infinity }) ?? []
   if (turns.length === 0) return null
 
   const result = await compressSession({ turns, summarizer, config: store.config })
-  writeCompressed(store.config, session, result, stat)
+  writeCompressed(store.config, session, result, stat, session.updatedAt ?? null)
   return result
 }
 
@@ -706,7 +706,7 @@ export async function sendSelection(store, body) {
 
   if (picks.length === 0) return { ok: false, error: 'nothing selected' }
 
-  const { markdown, count } = buildSelection({ picks, note })
+  const { markdown, count, sources } = buildSelection({ picks, note })
   // Every pick has to name the session it came from, or the excerpt cannot be
   // checked. `buildSelection` drops the ones that do not; if all of them were
   // dropped, there is nothing to send and sending nothing is the honest outcome.
@@ -715,29 +715,32 @@ export async function sendSelection(store, body) {
   // The anchor session is the first pick's. The injectors use it for the working
   // directory and the packet placement; a selection can span several sessions,
   // so the first is the one they are told about.
-  const first = picks[0]
+  const first = sources[0]
   const entry = store.byKey.get(`${first.harness}:${first.session}`)
   const session = entry ? publicSession(entry.session) : { harness: first.harness, id: first.session, title: first.title ?? null, cwd: null }
 
+  const packetFile = writeSelection(store.config, markdown)
   const result = await inject({ target, session, markdown, config: store.config })
   return {
     ok: result.ok,
     tier: result.tier ?? null,
     manual: Boolean(result.manual),
     file: result.file ?? null,
+    packetFile,
+    copied: Boolean(result.copied),
     // What the target actually said back, when it said anything. The receipt shows
     // it because "已注入" and "对方已经接手并回了话" are different claims.
     sessionId: result.sessionId ?? null,
     replied: Boolean(result.replied),
     output: result.output ?? null,
     chars: markdown.length,
-    picks: picks.length,
+    picks: count,
     detail: result.detail ?? null,
     nextStep: result.nextStep ?? null,
     error: result.ok ? null : result.error ?? 'failed',
     // A selection is an event worth recording for the same reason a transfer is:
     // otherwise a later reader cannot tell whether these excerpts were ever sent.
-    recorded: recordSelection(store.config, { picks, target, result }),
+    recorded: recordSelection(store.config, { picks: sources, target, result, packetFile }),
   }
 }
 
@@ -748,7 +751,7 @@ export async function sendSelection(store, body) {
  * question ("what has been sent to which target") keeps one answer. A separate
  * file would eventually disagree with this one about the same session.
  */
-function recordSelection(config, { picks, target, result }) {
+function recordSelection(config, { picks, target, result, packetFile }) {
   if (!result.ok) return false
   try {
     const sources = [...new Set(picks.map((p) => `${p.harness}:${p.session}`))]
@@ -761,7 +764,7 @@ function recordSelection(config, { picks, target, result }) {
           harness,
           target,
           tier: `selection:${result.tier ?? 'unknown'}`,
-          packetFile: result.file ?? null,
+          packetFile,
         },
         config,
       )
@@ -897,13 +900,19 @@ export function transferCandidates(store, { minTurns = 8 } = {}) {
  * the same behaviour as before. The panel passes one, because a minute of silence
  * is indistinguishable from a hung request.
  */
-async function handoff(store, key, target, progress = null, fast = false) {
+export async function handoff(store, key, target, progress = null, fast = false) {
   if (!key) return { ok: false, error: 'missing key' }
   const entry = store.byKey.get(key)
   if (!entry) return { ok: false, error: 'unknown session' }
 
   const session = publicSession(entry.session)
-  const turns = store.turnsFor(key) || []
+  const fullTurns = store.turnsFor(key, { maxTurns: Infinity })
+  if (!fullTurns?.length) throw new Error('未读到会话原文，已停止交接')
+  writeArchive({
+    session, turns: fullTurns, config: store.config,
+    blobStore: entry.manifest?.messages?.attachments?.blobStore ?? null,
+  })
+  const turns = store.turnsFor(key) || fullTurns
   const summarizer = new Summarizer(store.config)
 
   // Declared here rather than inside the slow branch: the final packet call reads
@@ -966,6 +975,16 @@ async function handoff(store, key, target, progress = null, fast = false) {
     fast,
   })
 
+  progress?.note('保存交接包和 Wiki 页面')
+  let compression = null
+  if (!fast && summarizer.available) {
+    try {
+      compression = await servedCompression(store, entry, summarizer, { fullTurns })
+    } catch (err) {
+      packet.errors.push('会话页压缩失败: ' + err.message)
+    }
+  }
+  const wiki = writeWiki({ session, turns, summary: packet.summary, packet, config: store.config, compression })
   progress?.done('packet', `${(packet.markdown?.length ?? 0).toLocaleString()} 字符`)
   progress?.stage('deliver', `目标是 ${target}`)
 
@@ -986,7 +1005,7 @@ async function handoff(store, key, target, progress = null, fast = false) {
         harness: session.harness,
         target,
         tier: delivery.tier ?? null,
-        packetFile: packet.file ?? null,
+        packetFile: wiki.sessionFile,
       },
       store.config,
     )
@@ -998,7 +1017,7 @@ async function handoff(store, key, target, progress = null, fast = false) {
   // return at the same speed whether or not warming works, and a warm-up failure
   // must never be reported as a transfer failure. A successful transfer is the
   // only signal that spending model calls on this project is justified.
-  if (delivery.ok) {
+  if (delivery.ok && !fast) {
     warmAfterTransfer({
       warmer: getWarmer(store),
       store,
@@ -1020,12 +1039,12 @@ async function handoff(store, key, target, progress = null, fast = false) {
   return {
     ok: delivery.ok,
     manual: Boolean(delivery.manual),
-    packet: { file: packet.file, summarized: !packet.fallback, errors: packet.errors },
+    packet: { file: wiki.sessionFile, summarized: !packet.fallback, errors: packet.errors },
     delivery,
     // Flattened for callers that only want the outcome; the nested objects are
     // kept because the dashboard reads them.
     tier: delivery.tier ?? null,
-    packetFile: packet.file ?? null,
+    packetFile: wiki.sessionFile,
     error: delivery.ok ? null : delivery.detail ?? 'delivery failed',
   }
 }

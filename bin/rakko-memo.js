@@ -402,6 +402,47 @@ async function handoff(opts) {
   console.log(`summary  ${summarizer.available ? 'LLM' : 'deterministic fallback (no provider configured)'}`)
   console.log('')
 
+  let archive
+  if (!opts['dry-run']) {
+    if (!fullTurns.length) throw new Error('未读到会话原文，已停止交接')
+    // The archive goes first, and for a stronger reason than injection: the source
+    // session may be compacted or deleted at any moment, and the transcript exists
+    // nowhere else. Injection failing is recoverable; losing the transcript is not.
+    //
+    // Writing it before the wiki also lets the compression cache bind to the archive
+    // it was built from - a cache with no anchor is one the reader cannot validate.
+    // The manifest is the only place that knows how this harness names and shards
+    // its own blob store, so the archive is handed that declaration rather than
+    // guessing a layout per harness.
+    archive = writeArchive({
+      session,
+      turns: fullTurns,
+      config,
+      blobStore: entry.manifest?.messages?.attachments?.blobStore ?? null,
+    })
+    console.log(`\narchive  ${archive.file}`)
+    // Says how much was newly written, not the total. Reporting "4034 turns" on an
+    // append that wrote 5 of them reads as if the whole session was transcribed
+    // again, which is exactly what this stopped doing.
+    const wrote = archive.rewritten
+      ? `${archive.turns} turns rewritten`
+      : archive.appended > 0
+        ? `${archive.appended} new turn(s) appended, ${archive.turns} total`
+        : `${archive.turns} turns already archived, nothing to write`
+    console.log(`         ${wrote}, ${(archive.fileBytes / 1024).toFixed(1)} KB on disk`)
+    if (archive.truncated) {
+      console.log(`         ⚠ source is shorter than the archive - rewritten as a compacted session`)
+    }
+    if (archive.blobs.length > 0) {
+      console.log(`         ${archive.blobs.length} attachment blob(s) saved`)
+    }
+    if (archive.redactions > 0) {
+      console.log(`         redacted ${archive.redactions} credential(s)`)
+    }
+    const size = archiveSize(config)
+    for (const warning of size.warnings) console.log(`         ⚠ ${warning}`)
+  }
+
   // Build a project brief first: it is what makes this an external memory rather
   // than a summary of one conversation. Slow (it may compress several sessions),
   // and skipped entirely with --no-brief or when there is no model.
@@ -449,7 +490,6 @@ async function handoff(opts) {
     turnCounts: store.turnCounts(),
     projectBrief,
   })
-  console.log(`packet   ${packet.file}`)
   if (packet.fallback && packet.errors.length > 0) {
     console.log(`         fallback reason: ${packet.errors.join('; ')}`)
   }
@@ -459,43 +499,6 @@ async function handoff(opts) {
     console.log(packet.markdown)
     return
   }
-
-  // The archive goes first, and for a stronger reason than injection: the source
-  // session may be compacted or deleted at any moment, and the transcript exists
-  // nowhere else. Injection failing is recoverable; losing the transcript is not.
-  //
-  // Writing it before the wiki also lets the compression cache bind to the archive
-  // it was built from - a cache with no anchor is one the reader cannot validate.
-  // The manifest is the only place that knows how this harness names and shards
-  // its own blob store, so the archive is handed that declaration rather than
-  // guessing a layout per harness.
-  const archive = writeArchive({
-    session,
-    turns: fullTurns,
-    config,
-    blobStore: entry.manifest?.messages?.attachments?.blobStore ?? null,
-  })
-  console.log(`\narchive  ${archive.file}`)
-  // Says how much was newly written, not the total. Reporting "4034 turns" on an
-  // append that wrote 5 of them reads as if the whole session was transcribed
-  // again, which is exactly what this stopped doing.
-  const wrote = archive.rewritten
-    ? `${archive.turns} turns rewritten`
-    : archive.appended > 0
-      ? `${archive.appended} new turn(s) appended, ${archive.turns} total`
-      : `${archive.turns} turns already archived, nothing to write`
-  console.log(`         ${wrote}, ${(archive.fileBytes / 1024).toFixed(1)} KB on disk`)
-  if (archive.truncated) {
-    console.log(`         ⚠ source is shorter than the archive - rewritten as a compacted session`)
-  }
-  if (archive.blobs.length > 0) {
-    console.log(`         ${archive.blobs.length} attachment blob(s) saved`)
-  }
-  if (archive.redactions > 0) {
-    console.log(`         redacted ${archive.redactions} credential(s)`)
-  }
-  const size = archiveSize(config)
-  for (const warning of size.warnings) console.log(`         ⚠ ${warning}`)
 
   // The wiki is written before injection: it is the delivery channel that
   // works even when the target has no programmatic entry point, so it must not
@@ -529,6 +532,7 @@ async function handoff(opts) {
   const wiki = writeWiki({ session, turns, summary: packet.summary, packet, config, compression })
   console.log(`\nwiki     ${wiki.indexFile}`)
   console.log(`         project page ${wiki.projectFile}`)
+  console.log('packet   ' + wiki.sessionFile)
   if (wiki.sessionPage) console.log(`         session page ${wiki.sessionPage}`)
   if (wiki.redactions > 0) {
     console.log(`         redacted ${wiki.redactions} credential(s): ${wiki.redactedKinds.join(', ')}`)
@@ -546,7 +550,7 @@ async function handoff(opts) {
         harness: session.harness,
         target,
         tier: result.tier ?? null,
-        packetFile: packet.file ?? null,
+        packetFile: wiki.sessionFile,
       },
       config,
     )
@@ -704,7 +708,7 @@ async function writeCachedPage(store, session, cached, { maxTurns = 400 } = {}) 
     session,
     turns,
     summary: flattenOverview(cached),
-    packet,
+    packet: { ...packet, markdown: null },
     config,
     compression: { ...cached, compressedAt: cached.compressedAt ?? null },
   })
@@ -945,7 +949,7 @@ async function digest(opts) {
           session,
           turns,
           summary: flattenOverview(compression),
-          packet,
+          packet: { ...packet, markdown: null },
           config,
           compression,
         })

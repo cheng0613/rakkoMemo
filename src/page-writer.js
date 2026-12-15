@@ -52,7 +52,7 @@ export async function writeCachedPage(config, store, session, cached, { maxTurns
     session,
     turns,
     summary: flattenOverview(cached),
-    packet,
+    packet: { ...packet, markdown: null },
     config,
     compression: { ...cached, compressedAt: cached.compressedAt ?? null },
   })

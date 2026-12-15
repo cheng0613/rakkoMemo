@@ -18,7 +18,7 @@
 
   "packet": {
     "$comment": "Where handoff packets are written. Relative paths resolve against the session's cwd.",
-    "dir": ".relay/handoffs",
+    "dir": null,
     "recentTurns": 6
   },
 

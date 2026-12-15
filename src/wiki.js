@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 // Wiki: a cross-session, cross-harness index that agents can read by path.
 //
 // The problem this solves: most harnesses have no programmatic way to create a
@@ -1178,11 +1179,18 @@ export function writeWiki({ session, turns, summary, packet, config, compression
   // sessions even though this handoff is about one of them.
   const sessionPages = listSessionPagesForProject(config, session.cwd, session)
 
+  let sessionFile = null
+  if (packet?.markdown) {
+    const { text } = redact(packet.markdown)
+    sessionFile = path.join(sessionsDir, `${slug}_${session.harness}_${safeId(session.id)}.md`)
+    fs.writeFileSync(sessionFile, text, 'utf8')
+  }
+
   const page = renderProjectPage({
     session,
     turns: safeTurns,
     summary: safeSummary,
-    packet,
+    packet: sessionFile ? { ...packet, file: sessionFile } : packet,
     previous,
     sessionPages,
   })
@@ -1190,13 +1198,6 @@ export function writeWiki({ session, turns, summary, packet, config, compression
   // from a previous naming scheme, remove it so the project does not appear
   // twice - once with the history and once empty.
   writePage(projectFile, page, previous)
-
-  let sessionFile = null
-  if (packet?.markdown) {
-    const { text } = redact(packet.markdown)
-    sessionFile = path.join(sessionsDir, `${slug}_${session.harness}_${safeId(session.id)}.md`)
-    fs.writeFileSync(sessionFile, text, 'utf8')
-  }
 
   const indexFile = writeIndex(root)
 
@@ -1440,4 +1441,13 @@ export function projectFacts(cwd, config) {
     stale: /可能已过期/.test(text),
     cwdMissing: /工作目录已不存在/.test(text),
   }
+}
+
+// Selections can span sessions and must never replace a whole packet.
+export function writeSelection(config, markdown) {
+  const dir = path.join(wikiRoot(config), 'selections')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, randomUUID() + '.md')
+  fs.writeFileSync(file, redact(markdown).text, 'utf8')
+  return file
 }

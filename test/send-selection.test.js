@@ -70,8 +70,9 @@ test('a selection is delivered and a receipt is written for each session in it',
   assert.equal(result.picks, 2)
   assert.ok(result.chars > 0)
 
-  // Tier C writes into the session's project and copies nothing here.
-  const latest = path.join(projectDir, '.relay', 'handoffs', 'LATEST.md')
+  assert.deepEqual(fs.readdirSync(projectDir), [])
+  assert.equal(path.dirname(result.packetFile), path.join(store.config.wiki.dir, 'selections'))
+  const latest = path.join(store.config.wiki.dir, 'inbox', 'LATEST.md')
   assert.ok(fs.existsSync(latest), 'the selection must reach disk through the inject path')
   const written = fs.readFileSync(latest, 'utf8')
   assert.match(written, /选中的上下文/)
@@ -79,6 +80,8 @@ test('a selection is delivered and a receipt is written for each session in it',
   assert.match(written, /接着排查/)
 
   const ledger = listTransfers(store.config)
+  assert.ok(ledger.every((e) => e.packetFile === result.packetFile))
+  assert.equal(fs.readFileSync(result.packetFile, 'utf8'), written)
   const keys = ledger.map((e) => e.sourceKey).sort()
   assert.deepEqual(keys, ['cindy:aaa', 'pi:bbb'])
   assert.ok(ledger.every((e) => String(e.tier).startsWith('selection:')), 'the receipt says what it was')
@@ -89,7 +92,7 @@ test('a pick with no session is refused rather than sent untraceable', async () 
   const result = await sendSelection(store, { picks: [pick({ session: '' })] })
   assert.equal(result.ok, false)
   assert.match(result.error, /no usable picks/)
-  assert.ok(!fs.existsSync(path.join(projectDir, '.relay', 'handoffs', 'LATEST.md')))
+  assert.ok(!fs.existsSync(path.join(store.config.wiki.dir, 'inbox', 'LATEST.md')))
 })
 
 test('an empty selection is refused with a plain reason', async () => {
@@ -105,6 +108,7 @@ test('a failed delivery writes no receipt', async () => {
   store.config.inject = { file: { enabled: false } }
   const result = await sendSelection(store, { picks: [pick()] })
   assert.equal(result.ok, false)
+  assert.ok(fs.existsSync(result.packetFile))
   assert.deepEqual(listTransfers(store.config), [], 'a receipt for a delivery that never happened would be a lie')
 })
 
@@ -113,7 +117,7 @@ test('a credential inside a picked excerpt never reaches the file', async () => 
   await sendSelection(store, {
     picks: [pick({ text: 'token: sk-ant-api03-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' })],
   })
-  const written = fs.readFileSync(path.join(projectDir, '.relay', 'handoffs', 'LATEST.md'), 'utf8')
+  const written = fs.readFileSync(path.join(store.config.wiki.dir, 'inbox', 'LATEST.md'), 'utf8')
   assert.ok(!written.includes('sk-ant-api03-CCCC'), 'the raw key must not be on disk')
 })
 

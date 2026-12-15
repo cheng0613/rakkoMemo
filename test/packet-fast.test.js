@@ -55,6 +55,8 @@ test('fast mode does not call the summariser', async () => {
     target: 'pi',
     fast: true,
   })
+  assert.deepEqual(fs.readdirSync(dir), [])
+  assert.equal(result.file, undefined)
   assert.equal(called, 0, 'fast mode must not call the model')
   assert.equal(result.fallback, true)
   assert.ok(result.markdown.includes('未生成 LLM 摘要'), 'packet states the summary is missing')

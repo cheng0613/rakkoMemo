@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildPacket, pickInformativeTurns } from '../src/packet.js'
+import { buildPacket, packetDir, pickInformativeTurns } from '../src/packet.js'
 import { loadConfig, summarizerReady, DEFAULT_CONFIG } from '../src/config.js'
 import { inject, targetCapabilities } from '../src/inject.js'
 import { makePart } from '../src/schema.js'
@@ -31,7 +31,7 @@ const TURNS = [
 
 function tempConfig(overrides = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionbus-test-'))
-  return { dir, config: { ...structuredClone(DEFAULT_CONFIG), ...overrides } }
+  return { dir, config: { ...structuredClone(DEFAULT_CONFIG), relay: { dir: fs.mkdtempSync(path.join(os.tmpdir(), 'memo-data-')) }, ...overrides } }
 }
 
 test('packet contains front matter, goal and recent turns', async () => {
@@ -48,7 +48,8 @@ test('packet contains front matter, goal and recent turns', async () => {
   assert.match(result.markdown, /## 目标\n把登录改成 OAuth/)
   assert.match(result.markdown, /## 关键 3 轮原文/)
   assert.equal(result.fallback, true)
-  assert.ok(fs.existsSync(result.file))
+  assert.equal(result.file, undefined)
+  assert.deepEqual(fs.readdirSync(dir), [])
 })
 
 test('goal comes from the whole transcript, not just the recent tail', async () => {
@@ -73,9 +74,6 @@ test('goal comes from the whole transcript, not just the recent tail', async () 
 
 test('a missing working directory is reported, not silently omitted', async () => {
   const { dir, config } = tempConfig()
-  // The fallback writes into process.cwd(); point the packet at a temp dir so
-  // this test does not litter the repository.
-  config.packet.dir = path.join(dir, '.relay', 'handoffs')
   const result = await buildPacket({
     session: { id: 's10', harness: 'cindy', cwd: path.join(os.tmpdir(), 'sessionbus-gone-xyz') },
     turns: TURNS,
@@ -86,8 +84,7 @@ test('a missing working directory is reported, not silently omitted', async () =
   assert.match(result.markdown, /sessionbus-gone-xyz/)
   // No git section may be invented for a directory that is not there.
   assert.doesNotMatch(result.markdown, /## 代码状态/)
-  assert.equal(result.relocated, true)
-  assert.ok(!result.file.startsWith(process.cwd()), 'must not write into the repo')
+  assert.equal(result.file, undefined)
 })
 
 test('an existing working directory produces no missing-directory warning', async () => {
@@ -261,7 +258,7 @@ test('tier C reports itself as manual, not as a completed handoff', async () => 
   assert.match(result.nextStep, /读取/)
 })
 
-test('tier C writes the packet into .relay and nothing else', async () => {
+test('tier C writes only to the wiki inbox', async () => {
   const { dir, config } = tempConfig()
   config.inject.file.clipboard = false
   const result = await inject({
@@ -272,11 +269,11 @@ test('tier C writes the packet into .relay and nothing else', async () => {
   })
   assert.equal(result.ok, true)
   assert.equal(result.tier, 'C:file')
-  const file = path.join(dir, '.relay', 'handoffs', 'LATEST.md')
+  const file = path.join(config.relay.dir, 'wiki', 'inbox', 'LATEST.md')
   assert.ok(fs.existsSync(file))
   assert.equal(fs.readFileSync(file, 'utf8'), '# hello')
   // Nothing else in the project may be created or touched.
-  assert.deepEqual(fs.readdirSync(dir), ['.relay'])
+  assert.deepEqual(fs.readdirSync(dir), [])
 })
 
 test('inject falls through to tier C when tier A is disabled', async () => {
@@ -411,4 +408,15 @@ test('pi with provider enabled routes to A:rpc tier (not C:file fallback)', asyn
   assert.ok(result.attempted && result.attempted.length > 0, 'should have attempted A:rpc')
   assert.equal(result.attempted[0].tier, 'A:rpc', 'A:rpc must be tried first for pi')
   assert.match(result.attempted[0].error, /binary not found/, 'should show why A:rpc failed')
+})
+
+test('custom inbox paths resolve from the data directory, including legacy installs', () => {
+  const { dir, config } = tempConfig()
+  config.wiki.dir = dir
+  config.packet.dir = '.relay/handoffs'
+  assert.equal(packetDir(config), path.join(dir, 'inbox'))
+  config.packet.dir = 'custom'
+  assert.equal(packetDir(config), path.join(config.relay.dir, 'custom'))
+  config.packet.dir = dir
+  assert.equal(packetDir(config), dir)
 })

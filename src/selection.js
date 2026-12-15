@@ -93,6 +93,7 @@ export function buildSelection({ picks = [], note = '', config = null } = {}) {
     // to infer from the text: an empty render still contains the "选中内容"
     // heading, so a caller checking for that heading would send an empty block.
     count: clean.length,
+    sources: clean.map(({ harness, session }) => ({ harness, session })),
   }
 }
 

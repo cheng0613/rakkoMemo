@@ -16,7 +16,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { resolvePacketDir } from './packet.js'
+import { dataDir } from './paths.js'
+import { packetDir } from './packet.js'
 
 /**
  * @param {object} options
@@ -154,7 +155,7 @@ async function injectPiRpc(session, markdown, config) {
   }
   fs.mkdirSync(sessionDir, { recursive: true })
 
-  const cwd = session.cwd && fs.existsSync(session.cwd) ? session.cwd : resolvePacketDir(session, config).dir
+  const cwd = agentCwd(session, config)
   const child = spawnBin(
     bin,
     [
@@ -309,7 +310,7 @@ async function injectOpencode(session, markdown, config) {
   let child = null
   if (!existing) {
     child = spawnBin(bin, ['serve', '--port', String(port), '--hostname', '127.0.0.1'], {
-      cwd: session.cwd || process.cwd(),
+      cwd: agentCwd(session, config),
       stdio: 'ignore',
     })
     const up = await waitForServer(base, spec.startTimeoutMs ?? 30000)
@@ -448,17 +449,7 @@ async function injectCli(spec, session, markdown, kind, config) {
   const provider = spec.provider
   const args = cliArgs(kind, provider)
 
-  // Spawning into a directory that no longer exists fails with ENOENT, which
-  // looks exactly like a missing binary and would silently drop the handoff to
-  // tier C. The source session's cwd can be gone (a deleted or moved project),
-  // so fall back to where the packet actually landed: that is the directory the
-  // target agent can reach, and it is where the packet says the work continues.
-  let cwd = session.cwd
-  let cwdRelocated = false
-  if (!cwd || !fs.existsSync(cwd)) {
-    cwd = resolvePacketDir(session, config).dir
-    cwdRelocated = true
-  }
+  const cwd = agentCwd(session, config)
 
   const env = { ...process.env }
   if (provider?.apiKey) {
@@ -538,9 +529,15 @@ export function detectAuthFailure(output) {
 
 /* --------------------------------------------------------- tier C: file */
 
+function agentCwd(session, config) {
+  if (session.cwd && fs.existsSync(session.cwd)) return session.cwd
+  const dir = dataDir(config)
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
 async function injectFile(session, markdown, config) {
-  const placement = resolvePacketDir(session, config)
-  const target = placement.dir
+  const target = packetDir(config)
   fs.mkdirSync(target, { recursive: true })
 
   const file = path.join(target, 'LATEST.md')
@@ -550,9 +547,7 @@ async function injectFile(session, markdown, config) {
   if (config.inject?.file?.clipboard) copied = await copyToClipboard(markdown)
 
   const via = copied ? '粘贴剪贴板内容（Ctrl+V）' : `读取 ${file}`
-  const nextStep = placement.relocated
-    ? `⚠ ${placement.reason}。请手动把交接包交给目标 Agent：新建会话后${via}`
-    : `在 ${target} 的 Agent 里新建会话，${via}`
+  const nextStep = '在目标 Agent 里新建会话，' + via
 
   return {
     ok: true,
@@ -562,7 +557,7 @@ async function injectFile(session, markdown, config) {
     // plainly beats a success message that leaves the user waiting for an
     // agent that was never launched.
     manual: true,
-    relocated: placement.relocated,
+    copied,
     detail: copied ? `wrote ${file} and copied to clipboard` : `wrote ${file}`,
     nextStep,
   }

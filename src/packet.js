@@ -1,3 +1,4 @@
+import { dataDir, wikiRoot } from './paths.js'
 // Handoff packet builder.
 //
 // A packet is the portable unit of context transfer. Session ids are not
@@ -161,10 +162,8 @@ export async function buildPacket({
     fallback,
     cwdMissing,
   })
-  const file = writePacket(session, config, markdown)
   return {
     markdown,
-    file,
     summary,
     fallback,
     errors,
@@ -183,7 +182,6 @@ export async function buildPacket({
       git,
       cwdMissing,
     },
-    relocated: resolvePacketDir(session, config).relocated,
     redactions: hitCount(redactionHits),
     redactedKinds: [...new Set(redactionHits.map((h) => h.name))],
   }
@@ -938,40 +936,9 @@ function firstUserGoal(turns) {
   return null
 }
 
-/* ---------------------------------------------------------------- write */
-
-/**
- * Where a packet is written, and whether that place is the project's.
- *
- * When the source session's working directory no longer exists we cannot
- * write the packet where the next agent will look for it. Falling back to
- * process.cwd() silently is worse than useless: the file is written somewhere
- * the target agent has no reason to read. So the fallback is reported.
- */
-export function resolvePacketDir(session, config) {
-  const dir = config.packet?.dir || '.relay/handoffs'
-  // An absolute path does not mean "inside the project": if the source cwd is
-  // gone, nothing we write is in the place the next agent will look.
-  const cwdOk = Boolean(session.cwd) && fs.existsSync(session.cwd)
-  if (path.isAbsolute(dir)) return { dir, inProject: cwdOk, relocated: !cwdOk, reason: cwdOk ? null : `源会话工作目录 ${session.cwd || '(无)'} 不存在` }
-  if (cwdOk) return { dir: path.join(session.cwd, dir), inProject: true, relocated: false, reason: null }
-  return {
-    dir: path.join(process.cwd(), dir),
-    inProject: false,
-    relocated: true,
-    reason: session.cwd
-      ? `源会话工作目录 ${session.cwd} 不存在，交接包只能写在 ${process.cwd()}`
-      : `源会话没有工作目录，交接包只能写在 ${process.cwd()}`,
-  }
-}
-
-function writePacket(session, config, markdown) {
-  const { dir: target } = resolvePacketDir(session, config)
-  fs.mkdirSync(target, { recursive: true })
-
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const safeId = String(session.id).replace(/[^\w.-]/g, '_').slice(0, 40)
-  const file = path.join(target, `${stamp}_${session.harness}_${safeId}.md`)
-  fs.writeFileSync(file, markdown, 'utf8')
-  return file
+// Recognize the old default copied from the example config.
+export function packetDir(config) {
+  const dir = config.packet?.dir
+  if (!dir || dir === '.relay/handoffs') return path.join(wikiRoot(config), 'inbox')
+  return path.resolve(dataDir(config), dir)
 }

@@ -12,7 +12,7 @@ export const DEFAULT_CONFIG = {
     temperature: 0.2,
   },
   packet: {
-    dir: '.relay/handoffs',
+    dir: null,
     recentTurns: 6,
   },
   // The wiki lives outside any project, so it is never committed by accident

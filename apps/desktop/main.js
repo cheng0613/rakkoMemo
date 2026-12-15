@@ -10,11 +10,8 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Store } from '../../src/store.js'
-import { createServer } from '../../src/server.js'
+import { createServer, handoff } from '../../src/server.js'
 import { loadConfig, summarizerReady } from '../../src/config.js'
-import { buildPacket } from '../../src/packet.js'
-import { Summarizer } from '../../src/summarizer.js'
-import { inject } from '../../src/inject.js'
 import { wikiPointer } from '../../src/pointer.js'
 import { createMirror } from '../../src/mirror.js'
 import { resolveHotkey } from './hotkey.js'
@@ -78,7 +75,7 @@ async function main() {
   createTray()
   registerHotkey()
 
-  ipcMain.handle('handoff', (_event, { key, target }) => runHandoff(key, target))
+  ipcMain.handle('handoff', (_event, { key, target }) => handoff(store, key, target))
   ipcMain.handle('open-external', (_event, url) => shell.openExternal(url))
   ipcMain.handle('hide-window', () => hideWindow())
 
@@ -315,30 +312,6 @@ function log(message) {
 }
 
 /* --------------------------------------------------------------- handoff */
-
-async function runHandoff(key, target) {
-  const entry = store.byKey.get(key)
-  if (!entry) return { ok: false, error: 'unknown session' }
-
-  const { raw, ...session } = entry.session
-  const turns = store.turnsFor(key) || []
-  const summarizer = new Summarizer(config)
-
-  const packet = await buildPacket({
-    session,
-    turns,
-    config,
-    summarizer: summarizer.available ? summarizer : null,
-    target,
-  })
-  const delivery = await inject({ target, session, markdown: packet.markdown, config })
-
-  return {
-    ok: delivery.ok,
-    packet: { file: packet.file, summarized: !packet.fallback, errors: packet.errors },
-    delivery,
-  }
-}
 
 function truncate(text, limit) {
   const str = String(text ?? '')
